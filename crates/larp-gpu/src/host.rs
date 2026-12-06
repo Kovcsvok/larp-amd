@@ -13809,13 +13809,20 @@ impl Host {
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
             };
-            // AMD's frame generation swap chain over ours, when asked for
+            // AMD's frame generation swap chain in place of ours, when asked for
             // (`crate::fsrfg::wrap`) and Streamline did not make it: FSR frame
-            // generation then shows and paces its frames itself.
+            // generation then shows and paces its frames itself. Where AMD's runtime
+            // took ours and failed, ours is made again.
             let swap_chain = if streamline {
                 swap_chain
             } else {
-                crate::fsrfg::wrap(&swap_chain, &self.queues[crate::queues::GRAPHICS]).unwrap_or(swap_chain)
+                match crate::fsrfg::wrap(swap_chain, &self.queues[crate::queues::GRAPHICS]) {
+                    Ok(amd) => amd,
+                    Err(Some(ours)) => ours,
+                    Err(None) => factory
+                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                        .cast::<IDXGISwapChain3>()?,
+                }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
