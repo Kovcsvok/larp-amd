@@ -158,6 +158,24 @@ impl PadState {
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// What the player used last: a pad of the host's (`true`), or the keyboard
+/// or a mouse button (`false`, as at the start). The button prompts follow it
+/// (`larp_game::prompts::hook::follow_last_device`).
+static PAD_USED_LAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a pad of the host's, not the keyboard or the mouse, was used last.
+pub fn pad_used_last() -> bool {
+    PAD_USED_LAST.load(Ordering::Relaxed)
+}
+
+/// Notes a use of a pad (`true`) or of the keyboard or mouse (`false`), with
+/// a line when it changes.
+fn used(pad: bool) {
+    if PAD_USED_LAST.swap(pad, Ordering::Relaxed) != pad {
+        tracing::debug!(pad, "input: the device used last changed");
+    }
+}
+
 struct PadActivity([AtomicU64; PADS]);
 
 impl PadActivity {
@@ -255,6 +273,9 @@ impl Packets {
             self.down[slot] = down;
         }
         ACTIVITY.observe(slot, pad, now());
+        if pad.pressed() {
+            used(true);
+        }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
@@ -822,6 +843,9 @@ impl State {
             keys.clear();
         }
         let any_pad = pads.iter().any(Option::is_some);
+        if !blocked && (!keys.is_empty() || mouse::buttons_down()) {
+            used(false);
+        }
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn

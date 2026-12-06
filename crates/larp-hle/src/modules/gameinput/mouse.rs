@@ -1137,6 +1137,11 @@ pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+/// Whether a mouse button is held in the title's window.
+pub(super) fn buttons_down() -> bool {
+    MOUSE_BUTTONS.load(Ordering::Relaxed) != 0
+}
+
 pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);

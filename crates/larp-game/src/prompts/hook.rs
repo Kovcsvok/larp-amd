@@ -93,6 +93,20 @@ static STYLE: OnceLock<Style> = OnceLock::new();
 /// answer is logged.
 static SERVED: AtomicBool = AtomicBool::new(false);
 
+/// With the prompts following the device used last ([`follow_last_device`]):
+/// whether a pad was. A movie that loads the icon movie while it was gets the
+/// title's own (Xbox) icons, one loading it after a key or a mouse button the
+/// redrawn ones.
+static PAD_USED_LAST: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Makes the redrawn icons follow the device used last: `pad_used_last`
+/// tells whether a pad was, and then the title keeps its own icons. A movie
+/// takes the icons when it loads, so a change shows on the screens loaded
+/// after it.
+pub fn follow_last_device(pad_used_last: fn() -> bool) {
+    let _ = PAD_USED_LAST.set(pad_used_last);
+}
+
 /// Warnings logged once each, however often their cause comes back.
 #[derive(Clone, Copy, Debug)]
 enum Warning {
@@ -408,6 +422,11 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     let Some(movie) = served(memory) else {
         return;
     };
+    let pad = PAD_USED_LAST.get().is_some_and(|pad_used_last| pad_used_last());
+    tracing::debug!(pad, "prompts: a movie loads the icon movie");
+    if pad {
+        return;
+    }
     // SAFETY: the name in the caller's record, owned by the caller.
     let Some(text) =
         unsafe { UiText::read(name) }.and_then(|name| address_text(movie, name.as_str()))

@@ -148,15 +148,30 @@ pub fn run(
     {
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        let mut follow = false;
         let style = match env_lc.as_deref() {
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
-            _ => auto_prompt_style(),
+            _ => {
+                let style = auto_prompt_style();
+                follow = follows_last_device(
+                    larp_hle::modules::gameinput::mouse::controls_mode(),
+                    style,
+                    larp_hle::modules::gameinput::mouse::mnk_enabled,
+                );
+                if follow { Some(larp_game::prompts::Style::KeyCaps) } else { style }
+            }
         };
+        if follow {
+            larp_game::prompts::hook::follow_last_device(larp_hle::modules::gameinput::pad_used_last);
+        }
         if let Some(style) = style {
             let label = match style {
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
+                larp_game::prompts::Style::KeyCaps if follow => {
+                    "Keyboard key caps, the Xbox buttons after a pad is used"
+                }
                 larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
             };
             
@@ -640,9 +655,33 @@ fn pick_prompt_style(
     }
 }
 
+/// Whether `LARP_PROMPTS=auto`'s prompts follow the device used last (key
+/// caps after a key or mouse button, the title's Xbox buttons after a pad):
+/// with `LARP_CONTROLS` unset and mouse & keyboard on, unless a
+/// DualSense/DS4 pad picked PlayStation symbols.
+fn follows_last_device(
+    mode: larp_hle::modules::gameinput::mouse::ControlsMode,
+    style: Option<larp_game::prompts::Style>,
+    mnk: impl FnOnce() -> bool,
+) -> bool {
+    mode == larp_hle::modules::gameinput::mouse::ControlsMode::Auto
+        && style != Some(larp_game::prompts::Style::PlayStation)
+        && mnk()
+}
+
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::pick_prompt_style;
+    use super::{follows_last_device, pick_prompt_style};
+
+    #[test]
+    fn auto_with_mouse_and_keyboard_follows_the_device_used_last() {
+        assert!(follows_last_device(ControlsMode::Auto, None, || true));
+        assert!(follows_last_device(ControlsMode::Auto, Some(Style::KeyCaps), || true));
+        assert!(!follows_last_device(ControlsMode::Auto, Some(Style::PlayStation), || true));
+        assert!(!follows_last_device(ControlsMode::Auto, None, || false));
+        assert!(!follows_last_device(ControlsMode::Pad, None, || true));
+        assert!(!follows_last_device(ControlsMode::Mnk, Some(Style::KeyCaps), || true));
+    }
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
 
