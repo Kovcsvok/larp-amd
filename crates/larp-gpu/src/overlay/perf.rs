@@ -134,8 +134,9 @@ mod sampler {
         /// When the title presented its last frame and the one before.
         title_at: [Option<Instant>; 2],
         /// The latencies of the last [`RATE_OVER_MS`] of frames, ms, with
-        /// when each was taken, oldest first.
-        latencies: VecDeque<(Instant, f32)>,
+        /// when each was taken and whether frame generation's pacer showed
+        /// the frame, oldest first.
+        latencies: VecDeque<(Instant, f32, bool)>,
     }
 
     impl Sampler {
@@ -144,12 +145,24 @@ mod sampler {
         /// its picture given to the swap chain. As PresentMon's display
         /// latency, less the time to the screen: the frame time, and with
         /// frame generation the wait for the generated pictures shown
-        /// before the title's own.
-        fn latency(&mut self, now: Instant, from: Instant) {
-            self.latencies.push_back((now, now.duration_since(from).as_secs_f32() * 1000.0));
-            while self.latencies.front().is_some_and(|&(at, _)| now.duration_since(at).as_secs_f32() * 1000.0 > RATE_OVER_MS) {
+        /// before the title's own (`paced`).
+        fn latency(&mut self, now: Instant, from: Instant, paced: bool) {
+            self.latencies.push_back((now, now.duration_since(from).as_secs_f32() * 1000.0, paced));
+            while self.latencies.front().is_some_and(|&(at, ..)| now.duration_since(at).as_secs_f32() * 1000.0 > RATE_OVER_MS) {
                 self.latencies.pop_front();
             }
+        }
+
+        /// The mean latency of the last second's frames: of those the pacer
+        /// showed where there are any (frame generation ran), else of all.
+        fn mean_latency(&self) -> Option<f32> {
+            let paced = self.latencies.iter().any(|&(.., paced)| paced);
+            let (n, sum) = self
+                .latencies
+                .iter()
+                .filter(|&&(.., p)| p == paced)
+                .fold((0u32, 0.0f32), |(n, sum), &(_, ms, _)| (n + 1, sum + ms));
+            (n > 0).then(|| sum / n as f32)
         }
     }
 
@@ -163,7 +176,7 @@ mod sampler {
         let t = TOGGLES.load(Ordering::Acquire);
         let Some(s) = held.as_mut().filter(|s| s.toggles == t) else { return };
         if let Some(from) = s.title_at[1] {
-            s.latency(Instant::now(), from);
+            s.latency(Instant::now(), from, true);
         }
     }
 
@@ -199,13 +212,13 @@ mod sampler {
             });
         }
         let s = held.as_mut().expect("made above");
-        // Without frame generation the title's picture goes to the swap
+        // Where frame generation does not take the frame (off, or without
+        // the title's upscaler in a menu), its picture goes to the swap
         // chain at its present: the frame's latency is the time since the
-        // present before. With it, the pacer says when ([`own_shown`]).
-        if crate::dlssfg::running().is_none()
-            && let Some(from) = s.title_at[0]
-        {
-            s.latency(now, from);
+        // present before. Where it does, the pacer says when ([`own_shown`]),
+        // and [`Sampler::mean_latency`] takes those.
+        if let Some(from) = s.title_at[0] {
+            s.latency(now, from, false);
         }
         s.title_at = [Some(now), s.title_at[0]];
         if s.refreshed.is_some() {
@@ -408,11 +421,9 @@ mod sampler {
             });
             // The last second's frames' latency, their mean.
             let label = larp_core::i18n::text("perf.latency");
-            if self.latencies.is_empty() {
-                rows.push(line(label, "-", Tone::Dim));
-            } else {
-                let mean = self.latencies.iter().map(|&(_, ms)| ms).sum::<f32>() / self.latencies.len() as f32;
-                rows.push(line(label, format!("{mean:.0} ms"), Tone::Value));
+            match self.mean_latency() {
+                Some(mean) => rows.push(line(label, format!("{mean:.0} ms"), Tone::Value)),
+                None => rows.push(line(label, "-", Tone::Dim)),
             }
             if COMPACT.load(Ordering::Relaxed) {
                 return Panel { columns: COMPACT_COLUMNS, rows };
