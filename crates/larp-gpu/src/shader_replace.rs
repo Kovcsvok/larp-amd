@@ -205,10 +205,7 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     files().get(&(hash.to_owned(), stage))
 }
 
-/// The file to use on the host's view heap: on the 2M-slot heap its wide
-/// variant; without one the portable file, except for the lighting programs
-/// [`needs_wide_lighting_variant`] names, which then keep the translation.
-fn pick_heap_variant<'a>(file: &'a File, hash: &str, stage: &str) -> Option<&'a File> {
+fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a File> {
     if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
         if let Some(wide) = file.wide.as_deref() {
             return Some(wide);
@@ -223,7 +220,7 @@ fn pick_heap_variant<'a>(file: &'a File, hash: &str, stage: &str) -> Option<&'a 
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    entry(hash, stage).and_then(|f| pick_heap_variant(f, hash, stage))
+    entry(hash, stage).and_then(|f| pick_heap_variant(hash, stage, f))
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -761,8 +758,8 @@ fn nvidia_shadow_policy(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    let o3_variant = pick_heap_variant(base, hash, stage);
-    let od_variant = base.od.as_deref().and_then(|od| pick_heap_variant(od, hash, stage));
+    let o3_variant = pick_heap_variant(hash, stage, base);
+    let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
         let host_info = crate::host::host();
