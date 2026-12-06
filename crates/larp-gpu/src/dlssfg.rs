@@ -1402,13 +1402,27 @@ impl Presenting {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     list.CopyResource(&back, source);
                 }
-                if !whole || !pictures.over.is_empty() {
+                // Under AMD's swap chain the planes over the picture (the
+                // interface) are drawn by its present callback over every
+                // picture it shows (`crate::fsrfg::set_interface`), so they
+                // go through no generation: here only the picture.
+                let amd_ui = crate::fsrfg::proxy() && running() == Some(Generator::Fsr);
+                if amd_ui {
+                    crate::fsrfg::set_interface(Some(crate::fsrfg::UiPlanes {
+                        planes: pictures.over.clone(),
+                        size,
+                        format,
+                    }));
+                }
+                if !whole || (!amd_ui && !pictures.over.is_empty()) {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                    if !amd_ui {
+                        for (plane, viewed) in &pictures.over {
+                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        }
                     }
                 }
                 if crate::overlay::shown() {
@@ -2309,6 +2323,13 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    // Under AMD's swap chain (`crate::fsrfg::proxy`) FSR's frame is
+    // generated and shown by it, paced by its own thread: the title's own
+    // picture is presented now and nothing waits for the pacer.
+    if generator == Generator::Fsr && crate::fsrfg::proxy() {
+        p.show(host, Shown::Kept);
+        return true;
+    }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
