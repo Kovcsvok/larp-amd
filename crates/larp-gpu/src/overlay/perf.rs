@@ -8,9 +8,12 @@
 //! process's and the card's memory (the card's as use / the limit of the
 //! kept textures / budget), what of the card's memory each of the layer's
 //! pools holds (`crate::hostmem`), and the host pipelines made and being
-//! made. Toggled with F9 (`larp_hle`'s
-//! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
-//! settings menu, in the middle, shows beside it.
+//! made. Under the graph, the latency of the title's frames ([`own_shown`]).
+//! Toggled with F9 (`larp_hle`'s
+//! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. With
+//! `LARP_PERF_OVERLAY=compact` it shows from the start as a small panel of
+//! the first three alone: the rates and frame time, the graph and the
+//! latency. The settings menu, in the middle, shows beside it.
 //!
 //! Hidden, a present reads one atomic here. Shown, each of the title's
 //! frames at the host's present notes its time ([`frame`]), and four times a
@@ -18,12 +21,16 @@
 //! frame line's per-second figures ([`second`]) and the system's memory
 //! queries; no lock of the submission path is taken.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
 /// environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
+
+/// Whether the panel is the small one (`LARP_PERF_OVERLAY=compact`), set
+/// with [`TOGGLES`] from the environment.
+static COMPACT: AtomicBool = AtomicBool::new(false);
 
 /// [`TOGGLES`], read from the environment the first time.
 fn toggles() -> u32 {
@@ -31,9 +38,17 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let on = std::env::var("LARP_PERF_OVERLAY").is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+    let value = std::env::var("LARP_PERF_OVERLAY").unwrap_or_default();
+    let on = !matches!(value.trim(), "" | "0");
+    COMPACT.store(value.trim().eq_ignore_ascii_case("compact"), Ordering::Relaxed);
     let _ = TOGGLES.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
+}
+
+/// The title's own picture of its last frame was given to the swap chain
+/// by frame generation's pacer, after the generated ones before it.
+pub(crate) fn own_shown() {
+    sampler::own_shown();
 }
 
 /// Shows the panel if it is hidden, hides it if it shows.
@@ -77,11 +92,18 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
+    use super::{BUSY, COMPACT, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
     const COLUMNS: u16 = 30;
+    /// The small panel's width: its graph shows the newest of the frames.
+    const COMPACT_COLUMNS: u16 = 22;
+
+    /// The width of the panel shown.
+    fn columns() -> u16 {
+        if COMPACT.load(Ordering::Relaxed) { COMPACT_COLUMNS } else { COLUMNS }
+    }
     const GRAPH: usize = COLUMNS as usize * 4;
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
@@ -109,6 +131,40 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// When the title presented its last frame and the one before.
+        title_at: [Option<Instant>; 2],
+        /// The latencies of the last [`RATE_OVER_MS`] of frames, ms, with
+        /// when each was taken, oldest first.
+        latencies: VecDeque<(Instant, f32)>,
+    }
+
+    impl Sampler {
+        /// A frame's latency taken `now`: from the start of its making, the
+        /// title's present before its own (when the title went on to it), to
+        /// its picture given to the swap chain. As PresentMon's display
+        /// latency, less the time to the screen: the frame time, and with
+        /// frame generation the wait for the generated pictures shown
+        /// before the title's own.
+        fn latency(&mut self, now: Instant, from: Instant) {
+            self.latencies.push_back((now, now.duration_since(from).as_secs_f32() * 1000.0));
+            while self.latencies.front().is_some_and(|&(at, _)| now.duration_since(at).as_secs_f32() * 1000.0 > RATE_OVER_MS) {
+                self.latencies.pop_front();
+            }
+        }
+    }
+
+    /// See [`super::own_shown`]: the latency of the title's frame before
+    /// its last present.
+    pub(super) fn own_shown() {
+        if toggles() % 2 == 0 {
+            return;
+        }
+        let mut held = lock();
+        let t = TOGGLES.load(Ordering::Acquire);
+        let Some(s) = held.as_mut().filter(|s| s.toggles == t) else { return };
+        if let Some(from) = s.title_at[1] {
+            s.latency(Instant::now(), from);
+        }
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -138,9 +194,20 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                title_at: [None, None],
+                latencies: VecDeque::new(),
             });
         }
         let s = held.as_mut().expect("made above");
+        // Without frame generation the title's picture goes to the swap
+        // chain at its present: the frame's latency is the time since the
+        // present before. With it, the pacer says when ([`own_shown`]).
+        if crate::dlssfg::running().is_none()
+            && let Some(from) = s.title_at[0]
+        {
+            s.latency(now, from);
+        }
+        s.title_at = [Some(now), s.title_at[0]];
         if s.refreshed.is_some() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
             s.times.push_back(ms);
@@ -176,7 +243,7 @@ mod sampler {
     /// A span that ends at the panel's right edge.
     fn right(text: impl Into<String>, tone: Tone) -> Span {
         let text = text.into();
-        span(COLUMNS.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
+        span(columns().saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
     }
 
     /// A row of a label at the left and its value at the right.
@@ -339,6 +406,17 @@ mod sampler {
                 band: Band::Bars(bars),
                 spans: Vec::new(),
             });
+            // The last second's frames' latency, their mean.
+            let label = larp_core::i18n::text("perf.latency");
+            if self.latencies.is_empty() {
+                rows.push(line(label, "-", Tone::Dim));
+            } else {
+                let mean = self.latencies.iter().map(|&(_, ms)| ms).sum::<f32>() / self.latencies.len() as f32;
+                rows.push(line(label, format!("{mean:.0} ms"), Tone::Value));
+            }
+            if COMPACT.load(Ordering::Relaxed) {
+                return Panel { columns: COMPACT_COLUMNS, rows };
+            }
             // The last minute's frames: the slowest hundredth and the
             // slowest thousandth of them, each as the mean of those
             // frames' times (at least one frame), and the longest.

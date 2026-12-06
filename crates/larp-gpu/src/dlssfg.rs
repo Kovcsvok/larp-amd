@@ -1412,6 +1412,9 @@ impl Presenting {
         }
         if ran {
             self.present();
+            if shown == Shown::Kept {
+                crate::overlay::perf::own_shown();
+            }
         }
     }
 
