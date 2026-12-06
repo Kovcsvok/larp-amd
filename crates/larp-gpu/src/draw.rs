@@ -3047,12 +3047,17 @@ impl State {
                 named.0 = list.id();
                 named.1.clear();
             }
+            // At the pipeline's first bind on this recording of the list
+            // only (a list's number is new at each reset, `HostList::id`):
+            // its name, and its hold. The title may release the pipeline
+            // before it submits the list; one hold keeps it, and a hold
+            // taken again took the list's lock and looked up its set at every
+            // change of pipeline.
             if named.1.insert(self.host_pipeline) {
                 list.used_pipeline(&p.name);
+                list.keep(&p.pso);
+                list.keep(&p.root);
             }
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -6638,15 +6643,19 @@ impl State {
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
-            let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+            // Executed where the record is, the host copy is borrowed (its
+            // reference count is not moved per execution); only records
+            // clamped in parts lie in a buffer of their own.
+            let split = if parts.is_some() {
+                let Some(split) = crate::indirect::bound_split(list, (&args.buffer, offset)) else {
+                    why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                    return false;
+                };
+                Some(split)
             } else {
-                Some((args.buffer.clone(), offset))
+                None
             };
-            let Some((bounded, at)) = bounded else {
-                why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return false;
-            };
+            let at = split.as_ref().map_or(offset, |&(_, at)| at);
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
             // Diagnostics: whether a record executed as made by its count's
@@ -6654,7 +6663,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
+                let bounded: &ID3D12Resource = split.as_ref().map_or(&args.buffer, |(buffer, _)| buffer);
+                crate::indirect::record_check(list, (bounded, at), tag.unwrap_or(u32::MAX))
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
@@ -6665,7 +6675,11 @@ impl State {
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
-            (bounded, at)
+            (split, at)
+        };
+        let bounded: &ID3D12Resource = match &bounded {
+            Some((buffer, _)) => buffer,
+            None => &args.buffer,
         };
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
@@ -6711,15 +6725,15 @@ impl State {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.list.ExecuteIndirect(*signature, 1, bounded, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
                 list.list.ExecuteIndirect(
-                    &signature,
+                    signature,
                     max,
-                    &bounded,
+                    bounded,
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
@@ -6830,19 +6844,22 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
+fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    type Made = Vec<((u32, u32), &'static ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
-    // thread's first ask of a kind only.
+    // thread's first ask of a kind only. A thread's own reference to each
+    // is held for the run (a few per thread), so an execution borrows it:
+    // no reference count is moved per call. (Every thread's executions
+    // moved the same object's count, twice per call, ~9,000 calls a frame.)
     thread_local! {
         static MINE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()));
+    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|&(_, s)| s));
     if mine.is_some() {
         return mine;
     }
-    let signature = host_signature_made(kind, stride)?;
-    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
+    let signature: &'static ID3D12CommandSignature = Box::leak(Box::new(host_signature_made(kind, stride)?));
+    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature)));
     Some(signature)
 }
 
