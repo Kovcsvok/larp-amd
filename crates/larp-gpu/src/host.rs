@@ -2111,6 +2111,7 @@ fn create() -> windows::core::Result<Host> {
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 rdna2,
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
+                split_joins = larp_shader::emit::split_joins_enabled(),
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); rdna2: no byte offset views"
             );
         }

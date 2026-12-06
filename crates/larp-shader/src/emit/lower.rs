@@ -2008,6 +2008,20 @@ pub fn set_host_amd(on: bool) {
 }
 
 /// Whether [`set_host_amd`] said the host GPU is AMD.
+/// Whether a scalar descriptor joined after a per-lane skip is taken as each lane's own
+/// ([`Lower::split_join`], larp #1118): `LARP_SPLIT_JOINS=1|0`. By default off on AMD hosts
+/// under Windows, where the descriptor stays the wave's as it was before #1118: the
+/// non-uniform handles and the retries it makes cost AMD's shader compiler seconds a
+/// pipeline (an RX 9070 XT remade its listed pipelines at under 2 a second instead of about
+/// 115, and the compiler crashed under it); on elsewhere.
+pub fn split_joins_enabled() -> bool {
+    match std::env::var("LARP_SPLIT_JOINS").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !(host_is_amd() && !super::on_wine()),
+    }
+}
+
 pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -9292,7 +9306,7 @@ impl<'a> Lower<'a> {
     /// known), or where the retry failed ([`with_split_joins`]), each lane keeps its own
     /// descriptor and the handle is non-uniform (`NonUniformResourceIndex`).
     fn split_join(&self, src: &Source) -> Result<bool, Why> {
-        if self.joined_alike(src) {
+        if !split_joins_enabled() || self.joined_alike(src) {
             return Ok(false);
         }
         let widenable = matches!(self.x.native.io, StageIo::Cs(_))
