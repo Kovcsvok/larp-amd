@@ -1,0 +1,42 @@
+diff --git a/apps/larp/src/host_name.rs b/apps/larp/src/host_name.rs
+index a28194e..62a9f40 100644
+--- a/apps/larp/src/host_name.rs
++++ b/apps/larp/src/host_name.rs
+@@ -81,9 +81,9 @@ impl Guard {
+ /// Shows the main module as `LARP_HOST_NAME` when that is set and usable.
+ ///
+ /// Call this before anything that can load a mod: a library loaded early (the
+-/// NVIDIA API in `advisor::check`, for one) can pull in a `winmm.dll` proxy
+-/// beside `larp.exe` as its own dependency, and the proxy reads the host's
+-/// name once, when it loads.
++/// NVIDIA API, queried by `run::menu_choices` and `advisor::check`, for one)
++/// can pull in a `winmm.dll` proxy beside `larp.exe` as its own dependency,
++/// and the proxy reads the host's name once, when it loads.
+ pub fn apply() -> Guard {
+     let Some(name) = configured() else {
+         return Guard {
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 83202d1..bbe9464 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -231,12 +231,17 @@ fn main() -> Result<()> {
+             card_budget,
+             title_args,
+         } => {
++            // First thing on the execute path, before anything that can load a
++            // DLL: `menu_choices` below queries NVIDIA's API, and `nvapi64.dll`
++            // pulls in a `winmm.dll` proxy beside larp.exe as its own
++            // dependency. A proxy or mod reads the process' name once, in its
++            // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
++            // be in place by then, or a patch gated on that name stays off.
++            let host = execute.then(host_name::apply);
+             // The start options chosen in the settings menu, where the
+             // environment and the command line leave them.
+             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+-            if execute {
+-                // Before anything that can pull a mod in (see `host_name::apply`).
+-                let host = host_name::apply();
++            if let Some(host) = host {
+                 advisor::check();
+                 mods::load_all(host);
+             }

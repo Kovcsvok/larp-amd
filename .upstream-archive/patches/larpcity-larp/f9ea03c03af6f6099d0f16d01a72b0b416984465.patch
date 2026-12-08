@@ -1,0 +1,111 @@
+diff --git a/README.md b/README.md
+index 3a24ed1..dd45d1e 100644
+--- a/README.md
++++ b/README.md
+@@ -25,7 +25,7 @@ developer or publisher.
+ | Guide | What It Covers |
+ |---|---|
+ | **[Releases — Which One Do I Download?](docs/releases.md)** | Stable vs AMD channels, FULL vs UPDATE zips, updating without recompiling shaders, verifying SHA-256 |
+-| **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher |
++| **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher, [MFG Unlocker + Streamline](docs/setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation) |
+ | **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
+ | **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC action-game keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
+ | **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
+@@ -116,7 +116,7 @@ Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver ver
+ - **10-Language UI Localisation (`--lang` / `LARP_LANGUAGE` / `F10` Language Menu):** English, Deutsch, Français, Español, Polski, Português (Brasil), Русский, Türkçe, 简体中文, and 繁體中文.
+ - **Full Mouse & Keyboard + Live `F10 → Controls` Editor (`LARP_CONTROLS=auto|mnk|pad`):** Raw Input mouse look, direct 1:1 camera, world-map mouse, full mouse-button bindings, keyboard driving toggle, and custom `controls.ini`.
+ - **Native DualSense / DualSense Edge / DualShock 4 HID** (USB & Bluetooth) with rumble, lightbar (`LARP_DS_LIGHTBAR`), adaptive triggers (`LARP_DS_TRIGGERS=1`), and PlayStation / PC keycap prompts (`LARP_PROMPTS=auto|playstation|keys|xbox`).
+-- **Upscalers & Frame Gen:** DLSS, FSR, DittoSR, MVFG, NVIDIA Streamline FG (`LARP_FG_BACKEND=streamline`), Reflex, HDR10 (`LARP_HDR=1`), live Exposure slider, and `LARP_MFG_UNLOCKER=1`.
++- **Upscalers & Frame Gen:** DLSS, FSR, DittoSR, MVFG, NVIDIA Streamline FG (`LARP_FG_BACKEND=streamline`, or picked automatically when `LARP_MFG_UNLOCKER=1` and the Streamline files are present), Reflex, HDR10 (`LARP_HDR=1`), live Exposure slider, and `LARP_MFG_UNLOCKER=1`. The multiplier is chosen in the MFG Unlocker menu (Backspace by default), not only in `F10`. Setup: [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation).
+ - **Built-in Tools:** `larp nv-profile` (auto NVIDIA shader heap without Profile Inspector), `larp zip-logs` (sanitized log packager), startup hardware/driver advisor, `mods\` DLL/ASI loader, and `LARP_TRAINER=1`.
+ 
+ ---
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index f494081..268cd15 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -52,7 +52,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_HDR` | `0`, `1` | `0` | Enables native HDR10 (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) when Windows HDR is on. |
+ | `LARP_HDR_MAX_NITS` | `200..10000` | EDID | Overrides display peak luminance reported to the title in HDR10 mode. |
+ | `LARP_HDR_PAPER_WHITE` | `80..500` | `150` | SDR HUD / UI brightness in nits when `LARP_HDR=1`. |
+-| `LARP_MFG_UNLOCKER` | `0`, `1` *(or `true`, `on`)* | `0` | Enables the built-in native MFG unlocker (`2x`–`6x` on RTX 40 Ada with DLSS-G 310.1+/310.7+ / OTA `.bin` and RTX 50 Blackwell) and loads an external `winmm.dll` / `MFGUnlocker.dll` from `<exe>\mfg\`, `<exe>\..\mfg\`, `%LOCALAPPDATA%\larp\{mfg,mfg-unlocker}\`, `%LOCALAPPDATA%\darner\{mfg,mfg-unlocker}\`, or `<exe>\winmm.dll` before D3D12/Streamline init if present (also the `F10` **MFG Unlocker** toggle). With `LARP_FG_BACKEND` unset, picks `streamline` automatically when both an external unlocker DLL and Streamline files are found; skips loading the external DLL if Streamline files are missing to avoid NGX `0xBAD00001`. On RTX 20/30, an external unlocker's NGX detours can break DLSS SuperSampling (`0xBAD00004`, `#818`/`#1080`) while Streamline FG still works; a one-shot warning is logged. |
++| `LARP_MFG_UNLOCKER` | `0`, `1` *(or `true`, `on`)* | `0` | Enables the built-in native MFG unlocker (`2x`–`6x` on RTX 40 Ada with DLSS-G 310.1+/310.7+ / OTA `.bin` and RTX 50 Blackwell) and loads an external `winmm.dll` / `MFGUnlocker.dll` from `<exe>\mfg\`, `<exe>\..\mfg\`, `%LOCALAPPDATA%\larp\{mfg,mfg-unlocker}\`, `%LOCALAPPDATA%\darner\{mfg,mfg-unlocker}\`, or `<exe>\winmm.dll` before D3D12/Streamline init if present (also the `F10` **MFG Unlocker** toggle). With `LARP_FG_BACKEND` unset, picks `streamline` automatically when both an external unlocker DLL and Streamline files are found; skips loading the external DLL if Streamline files are missing to avoid NGX `0xBAD00001`. On RTX 20/30, an external unlocker's NGX detours can break DLSS SuperSampling (`0xBAD00004`, `#818`/`#1080`) while Streamline FG still works; a one-shot warning is logged. Setup: [setup-and-quickstart.md](setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation). |
+ | `LARP_DLSS_LOG` | `0`, `1` | `0` | For `1`, include NVIDIA NGX library log messages in `play.log` at info level (also works in ordinary release builds). |
+ | `LARP_MFG_UNLOCKER_DLL` | `<path>` | unset | Explicit path to an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`). Setting this alone enables loading even without `LARP_MFG_UNLOCKER=1` and warns if the path is missing. |
+ | `LARP_CVV` | `0`, `1`, `off`, `on` | `0` (`off`) | Opt-in NVIDIA NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50; also toggleable in `F10` -> `nvapi_cvv`, applies on next start). |
+@@ -67,12 +67,12 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_FRAME_GENERATOR` | `dlss`, `fsr`, `mvfg`, `ditto` (or `1`..`4`, in that order) | unset: DLSS where it can generate, else FSR | What generates the frames between the title's (also the `F10` **Frame generator** row; the variable wins over it): NVIDIA DLSS frame generation, AMD FSR's, MVFG (the layer's own, any card) or DittoSR's. A generator named here is not replaced when it fails: frame generation then stays off for the run. |
+ | `LARP_FG_HUDLESS` | `0`, `off`, `false`, `no` to disable | on | Frame generation excludes the title's interface (DLSS-G `HUDLess` / FSR `HUDLessColor`) by capturing the frame before the UI composite. Set to `0` only if that capture misbehaves; frame generation then works as before it existed. |
+ | `LARP_FG_PACE_MADE` | `0` to disable | on | Frame generation paces the shown frames from when the GPU has made the first generated one, not from the title's present. Before, the generated frame reached the screen a generation's GPU time late while the title's own frame kept its slot, so the gaps alternated short and long (judder at an even frame count). `0` restores the old timing. |
+-| `LARP_FG_BACKEND` | `ngx`, `streamline` | `ngx` | Backend of DLSS frame generation. `ngx` is larp's own path (Windows and Wine alike). `streamline` is opt-in: NVIDIA Streamline (`sl.interposer.dll` + `sl.dlss_g`/`sl.reflex`/`sl.pcl`/`sl.common`, `nvngx_dlssg.dll`) is loaded before the device, the direct queue and swap chain are made through its proxies, and DLSS-G generates and paces frames at each present; Reflex then goes through Streamline. Without it, nothing of Streamline is loaded (except when it is picked for `LARP_MFG_UNLOCKER`, see there; setting this variable, to `ngx` too, always wins over that pick). Anything missing: a warning and the plain present. |
++| `LARP_FG_BACKEND` | `ngx`, `streamline` (`sl`) | `ngx` | Backend of DLSS frame generation. `ngx` is larp's own path (Windows and Wine alike). `streamline` is opt-in: NVIDIA Streamline (`sl.interposer.dll` + `sl.dlss_g`/`sl.reflex`/`sl.pcl`/`sl.common`, `nvngx_dlssg.dll`) is loaded before the device, the direct queue and swap chain are made through its proxies, and DLSS-G generates and paces frames at each present; Reflex then goes through Streamline. Without it, nothing of Streamline is loaded (except when it is picked for `LARP_MFG_UNLOCKER`, see there; setting this variable, to `ngx` too, always wins over that pick). Anything missing: a warning and the plain present. |
+ | `LARP_STREAMLINE_DIR` | `<path>` | first holding `sl.interposer.dll` of `<exe>\streamline`, `<exe>\dlss`, `LARP_DLSS_PATH` | Streamline's folder (`LARP_FG_BACKEND=streamline`, or the automatic pick for `LARP_MFG_UNLOCKER`). |
+ | `LARP_STREAMLINE_VERIFY` | `0` to skip | on | Authenticode signature check of `sl.interposer.dll` before it is loaded (Streamline backend only). |
+ | `LARP_STREAMLINE_LOG` | `<folder>` | unset | Streamline's own verbose log in that folder (Streamline backend only). |
+ | `LARP_SL_BUFFERS` | `2..8` | `4` | Back buffers of the swap chain while Streamline owns it (Streamline backend only). |
+-| `LARP_DLSS_PATH` | `<folder>` | unset (`dlss\` beside `larp.exe` if present; the launchers set `bin\dlss`) | The model folder: where NGX looks for DLSS's models (`nvngx_dlss.dll`, and `nvngx_dlssg.dll` for DLSS frame generation) after `larp.exe`'s own folder. Also one of the folders Streamline is looked for in (`LARP_STREAMLINE_DIR`). |
++| `LARP_DLSS_PATH` | `<folder>` | unset (`dlss\` beside `larp.exe` if present; the launchers set `bin\dlss`) | The model folder: where NGX looks for DLSS's models (`nvngx_dlss.dll`, and `nvngx_dlssg.dll` for DLSS frame generation) after `larp.exe`'s own folder. Also one of the folders Streamline is looked for in (`LARP_STREAMLINE_DIR`). When Streamline is used, this folder is also passed to Streamline as a plugin/NGX search path, so `nvngx_dlss.dll` can stay here rather than being copied into the Streamline folder (#1080, #1250). |
+ | `LARP_FSR_PATH` | `<folder>` | unset (`fsr\` beside `larp.exe`) | Folder holding FSR's `amd_fidelityfx_loader_dx12.dll` for AMD FSR upscaling/frame generation. Unset with no `fsr\` folder beside `larp.exe`, FSR is unavailable. |
+ | `LARP_REFLEX_SLEEP` | `0`, `off`, `false`, `no` to disable | `1` (on) | Controls whether `reflex::tick_begin()` calls the driver's pre-tick Reflex CPU sleep. Setting `0` skips only the pre-tick sleep while keeping Streamline Reflex and PCL frame markers active for DLSS Frame Generation. Not a free throughput switch: skipping the pre-tick sleep can keep ~1 additional frame queued on the host, trading input-to-photon latency for copy/graphics queue overlap (observed under Linux Proton / vkd3d-proton; native Windows untested). |
+ | `LARP_DITTOSR_PATH` | `<folder>` | `dittosr\` beside `larp.exe` | Folder holding DittoSR's `amd_fidelityfx_dx12.dll` (and its `dittosr.ini`): the upscaler `dittosr` and the frame generator `ditto` in the `F10` menu. DittoSR's frame generation is given the frame without the interface and the interface is put back over its frames unmoved (off with `LARP_FG_HUDLESS=0`). |
+diff --git a/docs/setup-and-quickstart.md b/docs/setup-and-quickstart.md
+index 4f15bc0..7fe8bd0 100644
+--- a/docs/setup-and-quickstart.md
++++ b/docs/setup-and-quickstart.md
+@@ -31,9 +31,10 @@ Larp\
+     ├── larp.exe          <-- replace this with the Enhanced release binary
+     ├── launch.ps1
+     ├── SDL3.dll
+-    ├── dlss\
++    ├── dlss\               (DLSS; can also hold the Streamline DLLs)
++    ├── streamline\         (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFG Unlocker, also used when LARP_FG_BACKEND=streamline)
+     ├── fsr\
+-    ├── streamline\       (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFGUnlocker)
++    ├── mfg\                (optional — MFG Unlocker winmm.dll, alternative to Larp\mfg\)
+     └── shader-replace\
+ ```
+ 
+@@ -146,3 +147,43 @@ Larp does not require an external launcher, but if you want to build and launch
+    }
+    ```
+ 4. Note that when launching outside `Larp\bin\`, you must also point `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH` to the folders from the Larp runtime package.
++
++---
++
++## 6. MFG Unlocker and Streamline DLSS Frame Generation
++
++Use this when you want DLSS Frame Generation / Multi-Frame Generation through [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (typically on RTX 30-series cards), or the built-in unlocker on RTX 40/50. An external unlocker hooks NVIDIA Streamline, not larp's default NGX path. The Streamline backend was merged in #133; from v1.1.7 it is picked automatically for the unlocker when the files are there (#492, #438, #473).
++
++Set this in `Larp\bin\launch.ps1` (or in the shell before `larp.exe run`), or turn on **Start → MFG Unlocker** in the `F10` menu:
++
++```powershell
++$env:LARP_MFG_UNLOCKER = '1'
++```
++
++You do not also have to set `LARP_FG_BACKEND=streamline`. If that variable is unset, and the Streamline DLLs plus an external unlocker DLL are found, larp picks the Streamline backend itself and logs `frame generation: Streamline backend picked for MFG Unlocker`. If a file is missing, the log names it and the folders searched, and the backend stays as it is (the default NGX path, which the unlocker does not hook). When Streamline is missing, the external unlocker DLL is also not loaded, so NGX does not fail with `0xBAD00001`. Setting `LARP_FG_BACKEND` yourself, including to `ngx`, always wins over that pick.
++
++On RTX 40 Ada and RTX 50 Blackwell, `LARP_MFG_UNLOCKER=1` enables larp's built-in unlocker (`2x`–`6x`) when no external DLL is present; no `winmm.dll` is required then.
++
++1. **Unlocker DLL (external).** With `LARP_MFG_UNLOCKER=1`, larp loads the first of these that exists, before the D3D12 device or Streamline starts. In each folder it looks for `winmm.dll`, then `MFGUnlocker.dll`:
++   - `<exe dir>\mfg\` (for example `Larp\bin\mfg\`)
++   - `<exe dir>\..\mfg\` (for example `Larp\mfg\`)
++   - `%LOCALAPPDATA%\larp\mfg\`
++   - `%LOCALAPPDATA%\larp\mfg-unlocker\`
++   - `%LOCALAPPDATA%\darner\mfg\`
++   - `%LOCALAPPDATA%\darner\mfg-unlocker\`
++   - then `<exe dir>\winmm.dll` (beside `larp.exe`)
++
++   Or set `LARP_MFG_UNLOCKER_DLL` to the full path of that DLL (this alone is enough; `LARP_MFG_UNLOCKER=1` is then not required). A `winmm.dll` beside `larp.exe` is also the delay-loaded proxy; if that file is already loaded, it is reused as the unlocker.
++
++2. **Streamline DLLs (NVIDIA-signed).** Put all of these in one folder:
++   `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, and `nvngx_dlssg.dll`.
++
++   The folder is `LARP_STREAMLINE_DIR` if that is set; otherwise the first of `<exe dir>\streamline`, `<exe dir>\dlss`, and `LARP_DLSS_PATH` that holds `sl.interposer.dll`. larp checks the Authenticode signature of `sl.interposer.dll` before loading it (`LARP_STREAMLINE_VERIFY=0` skips the check). Anything missing: a warning, and larp's plain present stays (the unlocker then typically stays on "Waiting for an active DLSS-G wrapper").
++
++   The DLSS Super Resolution model (`nvngx_dlss.dll`) can stay in the usual `bin\dlss` folder even if Streamline is in `bin\streamline`: Streamline is also given that model folder as a plugin search path (#1080, #1250).
++
++3. **In game.** In the `F10` menu, set the frame generator to DLSS and turn frame generation on. Then choose the multiplier in the **MFG Unlocker menu** (Backspace by default), not only in `F10`.
++
++On some setups an external unlocker stays at 2x even when a higher multiplier is asked for — for example an RTX 30-series card when the title is not on NVIDIA's list. That cap comes from the unlocker / DLSS-G, not from a larp switch. On RTX 20/30, an external unlocker's NGX detours can also make larp's DLSS Super Resolution fail with `0xBAD00004` while Streamline frame generation still works (#818, #1080); a warning is logged.
++
++`LARP_FG_BACKEND` also accepts `sl` as a synonym of `streamline`.

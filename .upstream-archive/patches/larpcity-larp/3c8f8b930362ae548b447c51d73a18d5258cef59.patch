@@ -1,0 +1,25 @@
+diff --git a/docs/controls-and-input.md b/docs/controls-and-input.md
+index e47cb10..8daf6e7 100644
+--- a/docs/controls-and-input.md
++++ b/docs/controls-and-input.md
+@@ -31,6 +31,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
+ | **Cycle Weapons / D-Pad Left-Right** | **Mouse Scroll Wheel** | D-Pad Left / Right |
+ | **Crouch / Stealth** | `Left Ctrl` | Left Stick Click (`L3`) |
+ | **Look Behind** | `C` / **Middle Mouse Click** | Right Stick Click (`R3`) |
++| **Focus / Special** | `CapsLock` *(default; configurable as `focus` in `controls.ini`)* | Left + Right Stick Click (`LS+RS`) |
+ | **Phone / D-Pad** | `1` `2` `3` `4` *(or Arrow Keys)* | D-Pad Up / Down / Left / Right |
+ | **Camera Mode / View** | `V` | View / Select |
+ | **Pause / Map** | `Esc` / `P` / `M` | Menu / Start |
+diff --git a/docs/controls.example.ini b/docs/controls.example.ini
+index 2350217..b389a88 100644
+--- a/docs/controls.example.ini
++++ b/docs/controls.example.ini
+@@ -42,6 +42,8 @@ weapon_wheel = TAB
+ cover = Q
+ crouch = CTRL
+ look_behind = C
++; Focus / Special (presses Left Stick + Right Stick together)
++focus = CAPSLOCK
+ view = V
+ menu = ESC
+ pause = P

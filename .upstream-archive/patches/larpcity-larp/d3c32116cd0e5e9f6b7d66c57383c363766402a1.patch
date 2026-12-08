@@ -1,0 +1,117 @@
+diff --git a/tools/frame-report/README.md b/tools/frame-report/README.md
+index bbc7525..6dc93d3 100644
+--- a/tools/frame-report/README.md
++++ b/tools/frame-report/README.md
+@@ -17,6 +17,10 @@ summary. The JSON gives FPS from frame-weighted milliseconds, the median of
+ window P95 values and the largest reported interval. A full-run P95 cannot be
+ reconstructed from window percentiles. Boundaries select whole reports.
+ 
+-Optional GPU columns need LARP_CARD_TIMES=1 and a matching frame count.
++Optional GPU columns need `LARP_CARD_TIMES=1` and a matching frame count.
+ The logger lists only the heaviest zones. A missing zone stays unknown and
+ coverage counts reports containing each metric. Queue waits may overlap.
++
++When the log includes the card-memory summary, the CSV also records per-window
++VRAM and shared GPU-memory use and budgets. The JSON reports peak VRAM and
++shared-memory use, their peak budget percentages, and per-field coverage.
+diff --git a/tools/frame-report/frame_report.py b/tools/frame-report/frame_report.py
+index 44ed9ee..5822768 100644
+--- a/tools/frame-report/frame_report.py
++++ b/tools/frame-report/frame_report.py
+@@ -20,6 +20,12 @@ CARD = {
+     "copy_wait": r"behind a wait for the copy queue ([\d.]+)",
+     "bvh": r"ray-tracing structure builds ([\d.]+)",
+ }
++MEMORY = {
++    "vram_used_mb": r"the card's own in use ([\d.]+) MB",
++    "vram_budget_mb": r"the card's own in use [\d.]+ MB of a budget of ([\d.]+) MB",
++    "shared_used_mb": r"the PC's shared with the card in use ([\d.]+) MB",
++    "shared_budget_mb": r"the PC's shared with the card in use [\d.]+ MB of ([\d.]+) MB",
++}
+ 
+ 
+ def number(line, pattern):
+@@ -76,6 +82,8 @@ def windows(lines, start=None, end=None):
+             count = number(line, r"per frame over (\d+) frames")
+             if count == row["frames"]:
+                 row.update({k: number(line, p) for k, p in CARD.items()})
++        elif row and "card memory, the system's count:" in line:
++            row.update({k: number(line, p) for k, p in MEMORY.items()})
+     if row and row.get("ms"):
+         yield row
+ 
+@@ -91,7 +99,25 @@ def summarize(rows):
+             return None
+         return round(sum(x * w for x, w in pairs) / sum(w for _, w in pairs), 3)
+ 
++    def peak(key):
++        values = [r[key] for r in rows if r.get(key) is not None]
++        return round(max(values), 3) if values else None
++
++    def peak_percent(used_key, budget_key):
++        ratios = [
++            100 * r[used_key] / r[budget_key]
++            for r in rows
++            if r.get(used_key) is not None and r.get(budget_key) not in (None, 0)
++        ]
++        return round(max(ratios), 2) if ratios else None
++
+     metrics = {k: average(k) for k in (*HOST, *CARD)}
++    memory = dict(
++        peak_vram_used_mb=peak("vram_used_mb"),
++        peak_vram_budget_percent=peak_percent("vram_used_mb", "vram_budget_mb"),
++        peak_shared_used_mb=peak("shared_used_mb"),
++        peak_shared_budget_percent=peak_percent("shared_used_mb", "shared_budget_mb"),
++    )
+     return dict(
+         start=rows[0]["utc"],
+         end=rows[-1]["utc"],
+@@ -101,7 +127,11 @@ def summarize(rows):
+         median_window_p95=statistics.median(r["p95"] for r in rows),
+         worst=max(r["worst"] for r in rows),
+         **metrics,
+-        coverage={k: sum(r.get(k) is not None for r in rows) for k in metrics},
++        **memory,
++        coverage={
++            k: sum(r.get(k) is not None for r in rows)
++            for k in (*metrics, *MEMORY)
++        },
+     )
+ 
+ 
+diff --git a/tools/frame-report/test_frame_report.py b/tools/frame-report/test_frame_report.py
+index 2402a4c..a5eadd1 100644
+--- a/tools/frame-report/test_frame_report.py
++++ b/tools/frame-report/test_frame_report.py
+@@ -90,6 +90,31 @@ class FrameTests(unittest.TestCase):
+                     self.assertIn(message, result.stderr)
+             self.assertEqual(list(Path(folder).iterdir()), [log])
+ 
++    def test_card_memory_is_recorded_and_peak_usage_is_reported(self):
++        lines = [
++            "2026-01-01T00:00:00Z times between presents over 60 frames: median 16, 95th percentile 20, longest 24",
++            "60 fps, 16.7 ms/frame, 4000 draws/frame; dropped per frame: 0",
++            "card memory, the system's count: the card's own in use 4096 MB of a budget of 8192 MB, the PC's shared with the card in use 512 MB of 16384 MB",
++            "2026-01-01T00:00:02Z times between presents over 60 frames: median 17, 95th percentile 21, longest 25",
++            "59 fps, 16.9 ms/frame, 4100 draws/frame; dropped per frame: 0",
++            "card memory, the system's count: the card's own in use 7168 MB of a budget of 8192 MB, the PC's shared with the card in use 1024 MB of 16384 MB",
++            "2026-01-01T00:00:04Z times between presents over 60 frames: median 18, 95th percentile 22, longest 26",
++            "58 fps, 17.2 ms/frame, 4200 draws/frame; dropped per frame: 0",
++        ]
++        rows = list(frame_report.windows(lines))
++        self.assertEqual(len(rows), 3)
++        self.assertEqual(rows[0]["vram_used_mb"], 4096)
++        self.assertEqual(rows[1]["shared_used_mb"], 1024)
++        self.assertNotIn("vram_used_mb", rows[2])
++
++        result = frame_report.summarize(rows)
++        self.assertEqual(result["peak_vram_used_mb"], 7168)
++        self.assertEqual(result["peak_vram_budget_percent"], 87.5)
++        self.assertEqual(result["peak_shared_used_mb"], 1024)
++        self.assertEqual(result["peak_shared_budget_percent"], 6.25)
++        self.assertEqual(result["coverage"]["vram_used_mb"], 2)
++        self.assertEqual(result["coverage"]["shared_used_mb"], 2)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

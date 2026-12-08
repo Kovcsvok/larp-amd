@@ -1,0 +1,22 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index a3a08b0..15bc1b0 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -8442,7 +8442,7 @@ impl Host {
+                 self.card_sent(crate::queues::GRAPHICS);
+                 fence.SetEventOnCompletion(sent, event)?;
+                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
+-                WaitForSingleObject(event, INFINITE);
++                wait_card(event, "a mip level read back");
+                 Ok(())
+             })()
+         };
+@@ -8598,7 +8598,7 @@ impl Host {
+                 self.card_sent(crate::queues::GRAPHICS);
+                 fence.SetEventOnCompletion(sent, event)?;
+                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
+-                WaitForSingleObject(event, INFINITE);
++                wait_card(event, "the relay's fetch");
+                 drop(waiting);
+                 Ok(after)
+             })()

@@ -1,0 +1,266 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 5cc7128..d4f9cd7 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -232,6 +232,7 @@ version = "0.1.0"
+ dependencies = [
+  "anyhow",
+  "thiserror",
++ "tracing",
+  "tracing-subscriber",
+ ]
+ 
+diff --git a/crates/larp-core/Cargo.toml b/crates/larp-core/Cargo.toml
+index f00ef29..f72e830 100644
+--- a/crates/larp-core/Cargo.toml
++++ b/crates/larp-core/Cargo.toml
+@@ -10,6 +10,7 @@ publish.workspace = true
+ [dependencies]
+ anyhow.workspace = true
+ thiserror.workspace = true
++tracing.workspace = true
+ tracing-subscriber.workspace = true
+ 
+ [features]
+diff --git a/crates/larp-core/src/lib.rs b/crates/larp-core/src/lib.rs
+index 143e3cd..3d71ac7 100644
+--- a/crates/larp-core/src/lib.rs
++++ b/crates/larp-core/src/lib.rs
+@@ -10,6 +10,7 @@ pub mod i18n;
+ pub mod logging;
+ pub mod pad;
+ pub mod policy;
++pub mod switch;
+ 
+ pub use config::Config;
+ pub use policy::{PolicyError, ensure_outside_repo};
+diff --git a/crates/larp-core/src/switch.rs b/crates/larp-core/src/switch.rs
+new file mode 100644
+index 0000000..f3ce4be
+--- /dev/null
++++ b/crates/larp-core/src/switch.rs
+@@ -0,0 +1,106 @@
++//! On/off switches read from the environment.
++//!
++//! The words: `1`, `on`, `true` and `yes` turn a switch on; `0`, `off`,
++//! `false`, `no` and an empty value turn it off. Case is ignored, and so is
++//! surrounding whitespace, which cmd keeps: `set LARP_X=0 && ...` stores
++//! `"0 "`. Any other value turns the switch on, with a warning.
++
++use std::ffi::OsStr;
++
++/// Read the switch `name` from the environment: off when unset or an off
++/// word, on for an on word, and on with a warning for any other value. Each
++/// call reads the variable again and warns again, so a caller that needs a
++/// fixed answer caches it.
++pub fn on(name: &str) -> bool {
++    value_on(name, std::env::var_os(name).as_deref())
++}
++
++/// Read a switch from a value already read, as [`on`] does; `name` is only
++/// for the warning.
++fn value_on(name: &str, value: Option<&OsStr>) -> bool {
++    match said(value) {
++        Said::Unset | Said::Off => false,
++        Said::On => true,
++        Said::Unknown(value) => {
++            tracing::warn!("{name}: {value:?} is not a switch word, read as on; use 1 or 0");
++            true
++        }
++    }
++}
++
++/// What a switch's raw value says.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Said<'a> {
++    Unset,
++    Off,
++    On,
++    Unknown(&'a OsStr),
++}
++
++/// Classify a switch's raw value (see the module docs).
++fn said(value: Option<&OsStr>) -> Said<'_> {
++    let Some(value) = value else {
++        return Said::Unset;
++    };
++    match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
++        "1" | "on" | "true" | "yes" => Said::On,
++        "" | "0" | "off" | "false" | "no" => Said::Off,
++        _ => Said::Unknown(value),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{Said, said, value_on};
++    use std::ffi::OsStr;
++
++    fn said_str(value: &str) -> Said<'_> {
++        said(Some(OsStr::new(value)))
++    }
++
++    #[test]
++    fn unset_is_unset() {
++        assert_eq!(said(None), Said::Unset);
++    }
++
++    #[test]
++    fn off_words() {
++        for value in [
++            "0", "", "off", "OFF", "false", "No", " 0", "0 ", "0\r", " off ",
++        ] {
++            assert_eq!(
++                said_str(value),
++                Said::Off,
++                "{value:?} should be an off word"
++            );
++        }
++    }
++
++    #[test]
++    fn on_words() {
++        for value in ["1", "on", "yes", "TRUE", " 1 "] {
++            assert_eq!(said_str(value), Said::On, "{value:?} should be an on word");
++        }
++    }
++
++    #[test]
++    fn other_values_are_unknown() {
++        for value in ["2", "00", "offline", "disabled", "\"0\""] {
++            assert_eq!(
++                said_str(value),
++                Said::Unknown(OsStr::new(value)),
++                "{value:?} should not be a switch word"
++            );
++        }
++    }
++
++    #[test]
++    fn on_reads_unset_and_off_words_as_off_and_anything_else_as_on() {
++        let on = |value: Option<&str>| value_on("LARP_TEST", value.map(OsStr::new));
++        assert!(!on(None), "unset");
++        assert!(!on(Some("0")), "\"0\", the documented off");
++        assert!(!on(Some("")), "empty");
++        assert!(on(Some("1")), "\"1\"");
++        assert!(on(Some("garbage")), "an unknown word reads as on");
++    }
++}
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 74c890f..63c2af1 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -113,7 +113,7 @@ pub(crate) struct Host {
+     /// The size of a render target descriptor, for the slots of the
+     /// threads' own view heaps ([`TargetViews`]; the depth heap has one).
+     rtv_size: u32,
+-    /// With `LARP_D3D12_DEBUG` set: the debug layer's messages.
++    /// With `LARP_D3D12_DEBUG` on: the debug layer's messages.
+     messages: Option<ID3D12InfoQueue>,
+     presenter: Mutex<Option<Presenter>>,
+     /// The adapter the device is on, for its memory budget
+@@ -838,6 +838,20 @@ pub(crate) fn started() -> u64 {
+     STARTED.load(Ordering::Acquire)
+ }
+ 
++/// `LARP_D3D12_DEBUG`: whether the D3D12 debug layer is asked for. Read once
++/// per run, so device creation and the pipeline watchdog see one answer.
++pub(crate) fn d3d12_debug_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DEBUG"))
++}
++
++/// `LARP_D3D12_GBV`: whether GPU-based validation is asked for, which acts
++/// only with the debug layer on ([`d3d12_debug_on`]). Read once per run.
++pub(crate) fn d3d12_gbv_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| d3d12_debug_on() && larp_core::switch::on("LARP_D3D12_GBV"))
++}
++
+ /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
+ /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
+ fn notes_on() -> bool {
+@@ -2051,29 +2065,41 @@ fn create() -> windows::core::Result<Host> {
+     unsafe {
+         // The debug layer under its switch, in every build: a fault that
+         // shows only at a release build's frame times is looked for there.
+-        let debug = std::env::var_os("LARP_D3D12_DEBUG").is_some();
++        let debug = d3d12_debug_on();
+         if debug {
+             let mut layer: Option<ID3D12Debug> = None;
+             match D3D12GetDebugInterface(&mut layer) {
+-                Ok(()) => layer.iter().for_each(|l| l.EnableDebugLayer()),
++                Ok(()) => match &layer {
++                    Some(l) => {
++                        l.EnableDebugLayer();
++                        tracing::info!("D3D12 debug layer: on (LARP_D3D12_DEBUG)");
++                    }
++                    None => tracing::warn!(
++                        "D3D12 debug layer: not available, no interface (LARP_D3D12_DEBUG)"
++                    ),
++                },
+                 Err(e) => tracing::warn!(error = %e, "D3D12 debug layer: not available (LARP_D3D12_DEBUG)"),
+             }
+             // GPU-based validation (`LARP_D3D12_GBV`): out-of-range
+             // descriptor heap indices and the like become messages naming
+             // the command instead of page faults. Without state tracking
+             // (directly indexed textures are not transitioned).
+-            if std::env::var_os("LARP_D3D12_GBV").is_some()
++            if d3d12_gbv_on()
+                 && let Some(l) = &layer
+             {
+                 if let Ok(d1) = l.cast::<ID3D12Debug1>() {
+                     d1.SetEnableGPUBasedValidation(true);
++                    tracing::info!("D3D12 debug layer: GPU-based validation on (LARP_D3D12_GBV)");
++                } else {
++                    tracing::warn!(
++                        "D3D12 debug layer: GPU-based validation not available (LARP_D3D12_GBV)"
++                    );
+                 }
+                 if let Ok(d2) = l.cast::<ID3D12Debug2>() {
+                     d2.SetGPUBasedValidationFlags(
+                         D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING,
+                     );
+                 }
+-                tracing::debug!("D3D12 debug layer: GPU-based validation on (LARP_D3D12_GBV)");
+             }
+         }
+         // Device-removed data (the command that faulted, the faulting
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index e3c4153..9297dad 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -605,18 +605,14 @@ pub(crate) fn feed_watchdog_at(at: usize) {
+ 
+ /// Whether the watchdog is fed for the whole run and not only while a title
+ /// thread waits for a pipeline: with GPU-based validation on
+-/// (`LARP_D3D12_GBV` with the debug layer; `crate::host`). Validation
++/// (`LARP_D3D12_GBV` with the debug layer; [`crate::host::d3d12_gbv_on`]). Validation
+ /// patches every shader, a pipeline's first use then takes a third of a
+ /// second to a second with no title thread in [`wait_for`], and the
+ /// world's first frame outlasts the watchdog's 30 seconds (one run
+ /// was ended by the watchdog). A frame's time under validation
+ /// says nothing the watchdog should judge.
+ fn feeds_always() -> bool {
+-    static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| {
+-        std::env::var_os("LARP_D3D12_DEBUG").is_some()
+-            && std::env::var_os("LARP_D3D12_GBV").is_some()
+-    })
++    crate::host::d3d12_gbv_on()
+ }
+ 
+ /// Title threads waiting in [`wait_for`] now.
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index c816aa3..33057d0 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -119,7 +119,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
+ | `LARP_MEMORY_ORPHANS` | `0`, `1` | `0` | Experimental (#468): releases the host copies of buffers the game has freed that only the address table of memory-reading shaders still holds, once idle for 8 frames, instead of keeping them until all 1,023 numbers are in use. Not yet checked in play; the `memory:` lines in the log (once a minute) show what it lets go. |
+ | `LARP_HOST_RAM_FLOOR_MB` | `<MiB>`, `0` | `768` | Least free physical RAM (MiB) for making a new card-side shadow copy; below it copies stay on the host instead. `0` = off. Uploads that return host memory are never gated. |
+ | `LARP_NO_ADVISOR` | `0`, `1` | `0` | Silences startup NVIDIA shader heap and XMP/EXPO RAM speed warnings. |
+-| `LARP_D3D12_DEBUG` | set (any value) | unset | Enables the Windows D3D12 debug layer (requires Graphics Tools optional feature). The variable's presence is the switch — `=0` still enables it; leave it unset to keep it off. |
++| `LARP_D3D12_DEBUG` | `0`, `1` (also `off`/`false`/`no`/empty and `on`/`true`/`yes`; case and surrounding whitespace ignored; any other value turns it on with a warning) | `0` | Enables the Windows D3D12 debug layer (requires Graphics Tools optional feature). |
+ | `LARP_D3D12_DRED` | set / unset | unset | Device-removed data: on a device removal the log names the command each list stopped at and the faulting GPU address. Small CPU cost. |
+ | `LARP_BYTE_VIEWS` | `0` | unset (on where supported) | `0` makes every buffer view by element instead of `ID3D12Device15::TryCreateShaderResourceView` byte-offset views. For bisecting `0x887A0005`. |
+ | `LARP_SHADER_REPLACE` | `<folder>`, `0` | `bin\shader-replace` | Folder of replacement shaders; `0` runs every shader as translated (no folder needed). For bisecting `0x887A0005`. |

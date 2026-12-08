@@ -1,0 +1,224 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index d4f9cd7..26544f3 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -215,12 +215,14 @@ dependencies = [
+  "iced-x86",
+  "larp-core",
+  "larp-game",
++ "larp-gpu",
+  "larp-hle",
+  "larp-loader",
+  "larp-pe",
+  "larp-shader",
+  "larp-tracy",
+  "memchr",
++ "mimalloc",
+  "tracing",
+  "walkdir",
+  "windows-sys",
+@@ -358,6 +360,15 @@ version = "0.2.191"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+ 
++[[package]]
++name = "libmimalloc-sys"
++version = "0.1.49"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
++dependencies = [
++ "cc",
++]
++
+ [[package]]
+ name = "log"
+ version = "0.4.35"
+@@ -392,6 +403,15 @@ version = "2.8.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+ 
++[[package]]
++name = "mimalloc"
++version = "0.1.52"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
++dependencies = [
++ "libmimalloc-sys",
++]
++
+ [[package]]
+ name = "nu-ansi-term"
+ version = "0.50.3"
+diff --git a/Cargo.toml b/Cargo.toml
+index 4fe95ae..f8f41c6 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -41,6 +41,9 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+ walkdir = "2.5.1"
+ # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
+ opus-pure = "0.2.4"
++# The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
++# from C++ source with the host compiler, no malloc override).
++mimalloc = { version = "0.1.52", default-features = false }
+ 
+ [workspace.lints.rust]
+ unsafe_op_in_unsafe_fn = "deny"
+diff --git a/apps/larp/Cargo.toml b/apps/larp/Cargo.toml
+index 8c1c2cf..14b5157 100644
+--- a/apps/larp/Cargo.toml
++++ b/apps/larp/Cargo.toml
+@@ -14,6 +14,9 @@ larp-loader.workspace = true
+ larp-hle.workspace = true
+ larp-shader = { workspace = true, features = ["host"] }
+ larp-game.workspace = true
++# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
++larp-gpu.workspace = true
++mimalloc.workspace = true
+ anyhow.workspace = true
+ blake3.workspace = true
+ iced-x86.workspace = true
+@@ -29,6 +32,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
+ # the host debug layer, scripted keys). Off in a plain release build.
+ diagnostics = [
+     "larp-core/diagnostics",
++    "larp-gpu/diagnostics",
+     "larp-hle/diagnostics",
+     "larp-loader/diagnostics",
+     "larp-shader/diagnostics",
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index a48746c..8877700 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -28,6 +28,35 @@ use std::path::PathBuf;
+ use anyhow::Result;
+ use clap::{Parser, Subcommand, ValueEnum};
+ 
++/// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
++/// bundles it with its default features), whose per-thread heaps keep the
++/// translation workers and the recording threads from queueing on the
++/// system heap's locks. It replaces no `malloc`: only what goes through
++/// Rust's global allocator comes from mimalloc (ours, and the blocks
++/// `XMemAllocDefault` takes with `std::alloc::alloc`), while the title's
++/// CRT `malloc`, `XMemVirtualAlloc`, the graphics runtime and the driver
++/// keep the system's heaps and `VirtualAlloc`, and no block is freed by an
++/// allocator other than its own. Its memory comes from `VirtualAlloc` with
++/// no fixed address, only a hint from 2 TiB up that falls back to an
++/// address the OS picks when that range is taken, so its blocks normally
++/// lie above 2^40 as the system heap's do: the same exposure, not a
++/// guarantee. Freed pages are scheduled for decommit once
++/// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
++/// is checked while the allocator runs or collects, so idle time alone
++/// does not promise the memory back.
++#[cfg(not(feature = "diagnostics"))]
++#[global_allocator]
++static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
++
++/// In diagnostics builds every block of ours is counted on its way to
++/// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
++/// `diagnostics` feature selects it: other binaries and the tests, and a
++/// build that turns on just `larp-gpu/diagnostics` (feature unification
++/// included), leave their allocator uncounted and those counters at zero.
++#[cfg(feature = "diagnostics")]
++#[global_allocator]
++static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
++
+ #[derive(Parser)]
+ #[command(
+     name = "larp",
+diff --git a/crates/larp-gpu/src/copystat.rs b/crates/larp-gpu/src/copystat.rs
+index a1a68b3..2dfad67 100644
+--- a/crates/larp-gpu/src/copystat.rs
++++ b/crates/larp-gpu/src/copystat.rs
+@@ -337,11 +337,12 @@ pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
+ /// Our own allocations alive now, by size of block (under 4 KiB, to 64 KiB,
+ /// to 1 MiB, larger): bytes, then blocks. "Our own" is the Rust code of
+ /// every crate in the process: in diagnostics builds [`Counting`] stands in
+-/// front of the system's heap. The memory map's "process heap segments"
+-/// hold the blocks under about half a megabyte of ours, of the graphics
+-/// runtime and of the driver alike (3.5 GB in one run's gameplay, growing by
+-/// some 2 MB a frame, and nothing said whose): this says which part is
+-/// ours. Bigger blocks are allocations of their own in the map.
++/// front of the binary's allocator (mimalloc, whose arenas the memory map
++/// lists among the other private allocations of 1 MB and more). The map's
++/// "process heap segments" hold the graphics runtime's and the driver's
++/// blocks (before mimalloc, ours too: 3.5 GB in one run's gameplay, growing
++/// by some 2 MB a frame, and nothing said whose): this says which part is
++/// ours.
+ static OWN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+ 
+ /// The class of [`OWN`] a block of `size` bytes counts in.
+@@ -401,16 +402,18 @@ fn big_blocks() -> String {
+     if text.is_empty() { "none".into() } else { text.join(", ") }
+ }
+ 
+-/// The system's allocator with every block counted in [`OWN`] (two atomic
+-/// additions per allocation and per release: diagnostics builds only).
+-struct Counting;
++/// An allocator with every block counted in [`OWN`] (two atomic additions
++/// per allocation and per release: diagnostics builds only). The `larp`
++/// binary makes it its global allocator around mimalloc; a library never
++/// does, so the binary alone picks what stands behind it.
++pub struct Counting<A>(pub A);
+ 
+-// SAFETY: every call goes to the system's allocator unchanged; only
+-// counters are kept beside it.
+-unsafe impl std::alloc::GlobalAlloc for Counting {
++// SAFETY: every call goes to the inner allocator unchanged; only counters
++// are kept beside it.
++unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for Counting<A> {
+     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+         // SAFETY: the caller's contract, passed on.
+-        let at = unsafe { std::alloc::System.alloc(layout) };
++        let at = unsafe { self.0.alloc(layout) };
+         if !at.is_null() {
+             own(layout.size(), true);
+             big(at, layout.size(), true);
+@@ -420,7 +423,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
+ 
+     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+         // SAFETY: the caller's contract, passed on.
+-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
++        let at = unsafe { self.0.alloc_zeroed(layout) };
+         if !at.is_null() {
+             own(layout.size(), true);
+             big(at, layout.size(), true);
+@@ -432,12 +435,12 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
+         own(layout.size(), false);
+         big(at, layout.size(), false);
+         // SAFETY: the caller's contract, passed on.
+-        unsafe { std::alloc::System.dealloc(at, layout) };
++        unsafe { self.0.dealloc(at, layout) };
+     }
+ 
+     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+         // SAFETY: the caller's contract, passed on.
+-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
++        let moved = unsafe { self.0.realloc(at, layout, size) };
+         if !moved.is_null() {
+             own(layout.size(), false);
+             own(size, true);
+@@ -448,9 +451,6 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
+     }
+ }
+ 
+-#[global_allocator]
+-static HEAP: Counting = Counting;
+-
+ /// The process's memory in bytes: in physical memory, and committed
+ /// (private bytes).
+ fn process_memory() -> (u64, u64) {
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 349deca..ea52887 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -68,6 +68,10 @@ mod constcheck;
+ pub mod passrec;
+ #[cfg(feature = "diagnostics")]
+ mod copystat;
++/// The diagnostics build's counting allocator, for the binary to wrap its
++/// own in.
++#[cfg(feature = "diagnostics")]
++pub use copystat::Counting;
+ pub mod descriptor;
+ pub mod device;
+ mod draw;

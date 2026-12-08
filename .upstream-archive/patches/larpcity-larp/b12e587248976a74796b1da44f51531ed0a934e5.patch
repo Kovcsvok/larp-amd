@@ -1,0 +1,83 @@
+diff --git a/.github/CODEOWNERS b/.github/CODEOWNERS
+index 5aacea7..b46f92f 100644
+--- a/.github/CODEOWNERS
++++ b/.github/CODEOWNERS
+@@ -2,11 +2,19 @@
+ # approve, and queue PRs once CI is green (GitHub enforces no self-approval).
+ * @gamingwithhomie @larpcity/maintainers @ZerefDragnee1l @vanya890 @ambrosia-works @SteamEngineAmur @ExzoTikStyle @Logan1h @prikhi @erdtreefaithful @owsware @aptenstudio @Kal0s-design @kadiratesdev @smacket-dev @MertBak
+ 
+-# Strictly repository-admin only (CI/workflows, build scripts, dependencies, and PR #376 blob scoping).
++# Strictly repository-admin only (CI/workflows, build scripts, cargo config,
++# dependencies, executable launcher/shell scripts, and PR #376 blob scoping).
+ /.github/ @gamingwithhomie
++**/.cargo/ @gamingwithhomie
+ **/Cargo.toml @gamingwithhomie
+ /Cargo.lock @gamingwithhomie
+ **/build.rs @gamingwithhomie
++/docs/launchers/ @gamingwithhomie
++/linux/ @gamingwithhomie
++*.bat @gamingwithhomie
++*.cmd @gamingwithhomie
++*.ps1 @gamingwithhomie
++*.sh @gamingwithhomie
+ /crates/larp-gpu/src/pipeline/blobs.rs @gamingwithhomie
+ 
+ # Shader & replacement-shader changes (Cache: PARTIAL/FULL) — require admin or shader reviewer sign-off
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 88755a5..510190e 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -64,14 +64,51 @@ jobs:
+         run: |
+           BASE="${{ github.event.pull_request.base.sha }}"
+           HEAD="${{ github.event.pull_request.head.sha }}"
+-          BAD=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -iE '\.(exe|dll|pdb|so|dylib|zip|7z|rar|tar\.gz|iso|xvd)$' || true)
++          BAD=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -iE '\.(exe|dll|pdb|so|dylib|sys|scr|msi|cab|hta|vbs|com|pif|lnk|jar|zip|7z|rar|tar\.gz|iso|xvd)$' || true)
+           if [ -n "$BAD" ]; then
+-            echo "::error::Binary or archive files must not be committed to the repository:"
++            echo "::error::Binary, installer, or archive files must not be committed to the repository:"
+             echo "$BAD"
+             exit 1
+           fi
+           echo "No forbidden binaries found in PR diff."
+ 
++      - name: Supply-chain and Trojan-Source security guard
++        run: |
++          python3 - <<'PY'
++          import os, re, sys
++
++          BIDI = re.compile(r'[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]')
++          DROPPER = re.compile(
++              r'(?i)(-EncodedCommand|\bDownloadString\b|\bDownloadFile\b|\bInvoke-WebRequest\b|\bInvoke-RestMethod\b|\bURLDownloadToFile\b|\bcertutil\b|\bbitsadmin\b)'
++          )
++
++          errors = []
++          scan_roots = ('crates', 'apps', 'docs/launchers', 'linux', '.github')
++          for root in scan_roots:
++              if not os.path.exists(root):
++                  continue
++              for dirpath, _, filenames in os.walk(root):
++                  for fn in filenames:
++                      p = os.path.join(dirpath, fn).replace('\\', '/')
++                      try:
++                          with open(p, 'r', encoding='utf-8') as f:
++                              text = f.read()
++                      except (UnicodeDecodeError, OSError):
++                          continue
++                      if BIDI.search(text):
++                          errors.append(f'::error file={p}::Hidden bidirectional Unicode character (Trojan-Source) detected.')
++                      if p.startswith(('docs/launchers/', 'linux/')) or p.endswith('/build.rs') or p == 'build.rs':
++                          m = DROPPER.search(text)
++                          if m:
++                              errors.append(f'::error file={p}::Suspicious download/encoded-exec pattern detected: {m.group(0)}')
++
++          if errors:
++              for e in errors:
++                  print(e)
++              sys.exit(1)
++          print('Supply-chain and Trojan-Source security guard passed.')
++          PY
++
+   windows-build-test:
+     name: Windows Build & Tests
+     runs-on: windows-latest

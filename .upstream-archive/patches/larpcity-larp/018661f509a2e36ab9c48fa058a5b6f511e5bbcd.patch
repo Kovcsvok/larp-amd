@@ -1,0 +1,655 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 3ab480d..b377e25 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -781,7 +781,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
+     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
+     let settings = storage.with_file_name("settings.ini");
+     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
+-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 17] = [
++    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+         ("controls", "LARP_CONTROLS", |v| match v {
+             "mnk" => Some("mnk"),
+             "pad" => Some("pad"),
+@@ -798,6 +798,12 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
+             "1" => Some("1"),
+             _ => None,
+         }),
++        ("ds_trigger_strength", "LARP_DS_TRIGGER_STRENGTH", |v| match v {
++            "medium" => Some("medium"),
++            "weak" => Some("weak"),
++            "off" => Some("off"),
++            _ => None,
++        }),
+         ("ds_lightbar", "LARP_DS_LIGHTBAR", |v| match v {
+             "off" => Some("off"),
+             "blue" => Some("blue"),
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index ea7dc33..b63b307 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -118,6 +118,12 @@ pub fn set_dualsense_haptics_gain_db(db: f32) {
+     haptics::set_gain_db(db);
+ }
+ 
++/// Updates the DualSense adaptive trigger effect intensity live from the F10 menu
++/// (`"strong"`, `"medium"`, `"weak"`, or `"off"`).
++pub fn set_dualsense_trigger_intensity(spec: &str) {
++    playstation::set_live_trigger_intensity(spec);
++}
++
+ /// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
+ /// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
+ /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
+diff --git a/crates/larp-hle/src/modules/gameinput/playstation.rs b/crates/larp-hle/src/modules/gameinput/playstation.rs
+index c5353cd..d0aeb55 100644
+--- a/crates/larp-hle/src/modules/gameinput/playstation.rs
++++ b/crates/larp-hle/src/modules/gameinput/playstation.rs
+@@ -357,19 +357,61 @@ fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
+         .unwrap_or_else(std::sync::PoisonError::into_inner)
+ }
+ 
++/// Live PS5-style trigger effect intensity (`0xFF` = not overridden live; falls
++/// back to `LARP_DS_TRIGGER_STRENGTH` env var, defaulting to `Strong`).
++static LIVE_TRIGGER_INTENSITY: std::sync::atomic::AtomicU8 =
++    std::sync::atomic::AtomicU8::new(0xFF);
++
++fn configured_trigger_intensity() -> super::ps5_trigger::Intensity {
++    static INTENSITY: std::sync::LazyLock<super::ps5_trigger::Intensity> =
++        std::sync::LazyLock::new(|| {
++            let word = larp_core::switch::word(
++                "LARP_DS_TRIGGER_STRENGTH",
++                &["strong", "medium", "weak", "off"],
++            );
++            super::ps5_trigger::Intensity::parse(word)
++        });
++    *INTENSITY
++}
++
++pub(super) fn trigger_intensity() -> super::ps5_trigger::Intensity {
++    let raw = LIVE_TRIGGER_INTENSITY.load(std::sync::atomic::Ordering::Acquire);
++    if raw == 0xFF {
++        configured_trigger_intensity()
++    } else {
++        super::ps5_trigger::Intensity::from_raw(raw)
++    }
++}
++
++/// Updates the DualSense trigger effect intensity live from the F10 menu.
++pub(super) fn set_live_trigger_intensity(spec: &str) {
++    let intensity = super::ps5_trigger::Intensity::parse(Some(spec));
++    LIVE_TRIGGER_INTENSITY.store(intensity as u8, std::sync::atomic::Ordering::Release);
++}
++
+ /// The effects to send: the title's own effects (from the hook) when it
+ /// built any this frame, otherwise the trigger levels GameInput's
+-/// `SetRumble` carries.
++/// `SetRumble` carries, scaled by the active [`trigger_intensity`].
+ pub(super) fn triggers() -> Triggers {
+     if RELEASING.load(std::sync::atomic::Ordering::Acquire) || !enabled() {
+         return Triggers::default();
+     }
++    // Debug sanity modes (`LARP_DS_TRIGGERS=2` test, `3` demo) bypass intensity
++    // scaling so hardware checks stay deterministic even when strength is Off.
+     match trigger_setting() {
+         TriggerSetting::Test => return test_effect(),
+         TriggerSetting::Demo => return title_demo_effect(),
+         _ => {}
+     }
+-    per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS))
++    let intensity = trigger_intensity();
++    if intensity == super::ps5_trigger::Intensity::Off {
++        return Triggers::default();
++    }
++    let raw = per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS));
++    Triggers {
++        left: super::ps5_trigger::scale_encoded(raw.left, intensity),
++        right: super::ps5_trigger::scale_encoded(raw.right, intensity),
++    }
+ }
+ 
+ /// Each trigger's effect: the title's own (from the hook) when it has one on
+@@ -2424,6 +2466,57 @@ mod tests {
+         assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
+     }
+ 
++    #[cfg(windows)]
++    #[test]
++    fn live_trigger_intensity_scales_and_releases_active_effects() {
++        use std::sync::atomic::Ordering;
++
++        let _guard = STATE_LOCK
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++
++        struct Reset;
++        impl Drop for Reset {
++            fn drop(&mut self) {
++                LIVE_TRIGGER_INTENSITY.store(0xFF, Ordering::Release);
++                RELEASING.store(false, Ordering::Release);
++                CONNECTED_NOW.store(false, Ordering::Release);
++                sync_active_hooks();
++                clear_effects();
++            }
++        }
++        let _reset = Reset;
++
++        CONNECTED_NOW.store(true, Ordering::Release);
++        let weapon = super::super::ps5_trigger::encode(super::super::ps5_trigger::Trigger::Weapon {
++            start: 2,
++            end: 6,
++            strength: 8,
++        });
++        *HOOKED
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers {
++            left: [0; 11],
++            right: weapon,
++        };
++
++        set_live_trigger_intensity("strong");
++        assert_eq!(triggers().right[3], 7);
++        set_live_trigger_intensity("medium");
++        assert_eq!(triggers().right[3], 4);
++        set_live_trigger_intensity("weak");
++        assert_eq!(triggers().right[3], 2);
++        set_live_trigger_intensity("off");
++        assert_eq!(triggers(), Triggers::default());
++        assert_eq!(
++            resolve_trigger_transition(Triggers { left: [0; 11], right: weapon }, triggers()).right,
++            effect_off()
++        );
++        // Switching back to strong restores the original full-strength effect immediately.
++        set_live_trigger_intensity("strong");
++        assert_eq!(triggers().right, weapon);
++    }
++
+     #[cfg(windows)]
+     #[test]
+     fn shutdown_is_idempotent_uninitialized_and_through_disconnect_with_active_trigger() {
+diff --git a/crates/larp-hle/src/modules/gameinput/ps5_trigger.rs b/crates/larp-hle/src/modules/gameinput/ps5_trigger.rs
+index a51434c..1f3757f 100644
+--- a/crates/larp-hle/src/modules/gameinput/ps5_trigger.rs
++++ b/crates/larp-hle/src/modules/gameinput/ps5_trigger.rs
+@@ -3,6 +3,96 @@
+ //! object's +0x10) are the PS5 handler's; the encodings are the pad's own.
+ //! Ported from lobomfz/VIctory-xmem#273 (`pad_effects.rs`, `dualsense.rs`).
+ 
++/// PS5-style adaptive trigger effect intensity (`LARP_DS_TRIGGER_STRENGTH` and
++/// live F10 setting): scales resistance and vibration amplitude while keeping
++/// active zones non-zero on `Weak`/`Medium` and cleanly releasing on `Off`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[repr(u8)]
++pub(super) enum Intensity {
++    Strong = 0,
++    Medium = 1,
++    Weak = 2,
++    Off = 3,
++}
++
++impl Intensity {
++    pub(super) fn parse(raw: Option<&str>) -> Self {
++        let Some(val) = raw.map(str::trim) else {
++            return Self::Strong;
++        };
++        if val.eq_ignore_ascii_case("off")
++            || val == "0"
++            || val.eq_ignore_ascii_case("false")
++            || val.eq_ignore_ascii_case("none")
++        {
++            return Self::Off;
++        }
++        if val.eq_ignore_ascii_case("weak") || val.eq_ignore_ascii_case("low") {
++            return Self::Weak;
++        }
++        if val.eq_ignore_ascii_case("medium") || val.eq_ignore_ascii_case("mid") {
++            return Self::Medium;
++        }
++        Self::Strong
++    }
++
++    pub(super) fn from_raw(raw: u8) -> Self {
++        match raw {
++            1 => Self::Medium,
++            2 => Self::Weak,
++            3 => Self::Off,
++            _ => Self::Strong,
++        }
++    }
++
++    fn scale_strength(self, strength: u8) -> u8 {
++        let s = strength.clamp(1, 8);
++        match self {
++            Self::Strong => s,
++            Self::Medium => ((u16::from(s) * 2 + 1) / 3).clamp(1, 8) as u8,
++            Self::Weak => ((u16::from(s) + 1) / 3).clamp(1, 8) as u8,
++            Self::Off => 0,
++        }
++    }
++}
++
++/// Scales an encoded 11-byte DualSense trigger payload (`0x21` Feedback,
++/// `0x25` Weapon, `0x26` Vibration) by `intensity`.
++///
++/// - `Strong` returns `effect` unchanged.
++/// - `Off` returns `[0; 11]` so the pad loop releases any active trigger (`0x05`).
++/// - `Medium` and `Weak` scale each active zone's 1..=8 strength while keeping
++///   every active zone >= 1 so active effects never accidentally latch at 0.
++pub(super) fn scale_encoded(mut effect: [u8; 11], intensity: Intensity) -> [u8; 11] {
++    if intensity == Intensity::Strong || effect[0] == 0 {
++        return effect;
++    }
++    if intensity == Intensity::Off {
++        return [0u8; 11];
++    }
++    match effect[0] {
++        0x21 | 0x26 => {
++            let active = u16::from_le_bytes([effect[1], effect[2]]);
++            let packed = u32::from_le_bytes([effect[3], effect[4], effect[5], effect[6]]);
++            let mut scaled = 0u32;
++            for zone in 0..10 {
++                if active & (1u16 << zone) != 0 {
++                    let s = (((packed >> (3 * zone)) & 7) as u8) + 1;
++                    let next = intensity.scale_strength(s);
++                    scaled |= u32::from(next.saturating_sub(1) & 7) << (3 * zone);
++                }
++            }
++            effect[3..7].copy_from_slice(&scaled.to_le_bytes());
++        }
++        0x25 => {
++            let s = (effect[3] & 7) + 1;
++            effect[3] = intensity.scale_strength(s).saturating_sub(1) & 7;
++        }
++        _ => {}
++    }
++    effect
++}
++
+ /// A trigger effect, as the title describes it (the PS5 build's modes).
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub(super) enum Trigger {
+@@ -267,4 +357,40 @@ mod tests {
+         assert_eq!(decode(2, &v), Some(Trigger::Off));
+         assert_eq!(decode(0, &v), None);
+     }
++
++    #[test]
++    fn intensity_parser_trims_and_scales_encoded_effects() {
++        assert_eq!(Intensity::parse(None), Intensity::Strong);
++        assert_eq!(Intensity::parse(Some("strong ")), Intensity::Strong);
++        assert_eq!(Intensity::parse(Some(" Medium ")), Intensity::Medium);
++        assert_eq!(Intensity::parse(Some("weak")), Intensity::Weak);
++        assert_eq!(Intensity::parse(Some(" LOW ")), Intensity::Weak);
++        assert_eq!(Intensity::parse(Some("off ")), Intensity::Off);
++        assert_eq!(Intensity::parse(Some("0 ")), Intensity::Off);
++
++        // Weapon strength 8 (encoded 7): Strong=7, Medium=4 (strength 5), Weak=2 (strength 3), Off=released.
++        let weapon = encode(Trigger::Weapon { start: 2, end: 6, strength: 8 });
++        assert_eq!(scale_encoded(weapon, Intensity::Strong), weapon);
++        assert_eq!(scale_encoded(weapon, Intensity::Medium)[3], 4);
++        assert_eq!(scale_encoded(weapon, Intensity::Weak)[3], 2);
++        assert_eq!(scale_encoded(weapon, Intensity::Off), [0u8; 11]);
++
++        // Multi-zone vibration preserves active mask and frequency while scaling each zone.
++        let vib = encode(Trigger::MultiVibration {
++            frequency: 42,
++            amplitudes: [0, 0, 0, 0, 0, 0, 0, 2, 8, 0],
++        });
++        let med = scale_encoded(vib, Intensity::Medium);
++        assert_eq!(med[0], 0x26);
++        assert_eq!(&med[1..3], &vib[1..3]);
++        assert_eq!(med[9], 42);
++        let med_packed = u32::from_le_bytes(med[3..7].try_into().unwrap());
++        assert_eq!((med_packed >> 21) & 7, 0); // strength 2 -> 1 (encoded 0)
++        assert_eq!((med_packed >> 24) & 7, 4); // strength 8 -> 5 (encoded 4)
++
++        let weak = scale_encoded(vib, Intensity::Weak);
++        let weak_packed = u32::from_le_bytes(weak[3..7].try_into().unwrap());
++        assert_eq!((weak_packed >> 21) & 7, 0); // active zone stays >= 1
++        assert_eq!((weak_packed >> 24) & 7, 2); // strength 8 -> 3 (encoded 2)
++    }
+ }
+diff --git a/crates/larp-hle/src/settings/extra.rs b/crates/larp-hle/src/settings/extra.rs
+index c4b8c39..ff50e21 100644
+--- a/crates/larp-hle/src/settings/extra.rs
++++ b/crates/larp-hle/src/settings/extra.rs
+@@ -69,6 +69,17 @@ pub(super) const STARTS: &[Start] = &[
+         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+         first: Some("LARP_DS_TRIGGERS"),
+     },
++    Start {
++        key: "ds_trigger_strength",
++        store: Store::Menu,
++        values: &[
++            ("strong", "look.intensity.strong"),
++            ("medium", "look.intensity.medium"),
++            ("weak", "look.intensity.weak"),
++            ("off", "menu.choice.off"),
++        ],
++        first: Some("LARP_DS_TRIGGER_STRENGTH"),
++    },
+     Start {
+         key: "ds_lightbar",
+         store: Store::Menu,
+@@ -329,6 +340,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
+         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+         return;
+     }
++    if o.key == "ds_trigger_strength" {
++        crate::modules::gameinput::set_dualsense_trigger_intensity(value);
++        println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
++        return;
++    }
+     if o.key == "ds_lightbar" {
+         crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
+         println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
+diff --git a/crates/larp-hle/src/settings/look.rs b/crates/larp-hle/src/settings/look.rs
+index fda09b3..c75d039 100644
+--- a/crates/larp-hle/src/settings/look.rs
++++ b/crates/larp-hle/src/settings/look.rs
+@@ -90,7 +90,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
+             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+             ("look.section.vehicle", &["*keyboard_driving"]),
+-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
++            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+         ],
+     ),
+     (
+@@ -758,7 +758,11 @@ fn view(s: &State) -> View {
+             let at = super::extra::current(s, i);
+             let mut notes = if matches!(
+                 o.key,
+-                "display_mode" | "graphics_preset" | "ds_lightbar" | "haptics_gain"
++                "display_mode"
++                    | "graphics_preset"
++                    | "ds_trigger_strength"
++                    | "ds_lightbar"
++                    | "haptics_gain"
+             ) || o.key.starts_with("panel_")
+                 || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+             {
+diff --git a/crates/larp-hle/src/settings/share.rs b/crates/larp-hle/src/settings/share.rs
+index bd5d1c0..2590009 100644
+--- a/crates/larp-hle/src/settings/share.rs
++++ b/crates/larp-hle/src/settings/share.rs
+@@ -351,14 +351,14 @@ impl Outcome {
+ 
+ /// Whether a start option's change waits for the next start: not the display
+ /// mode (set at once, as Alt+Enter does), not the panels' (read at their next
+-/// painting), and not live DualSense controls (`ds_lightbar`, `haptics_gain`,
+-/// or `ds_haptics` while the mixer hook is active).
++/// painting), and not live DualSense controls (`ds_trigger_strength`,
++/// `ds_lightbar`, `haptics_gain`, or `ds_haptics` while the mixer hook is active).
+ fn start_needs_restart(key: &str) -> bool {
+     start_needs_restart_with_haptics(key, crate::modules::gameinput::dualsense_haptics_live())
+ }
+ 
+ fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
+-    !matches!(key, "display_mode" | "ds_lightbar" | "haptics_gain")
++    !matches!(key, "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
+         && !key.starts_with("panel_")
+         && !(key == "ds_haptics" && haptics_live)
+ }
+@@ -923,6 +923,7 @@ mod tests {
+     #[test]
+     fn panels_and_the_display_mode_do_not_ask_for_a_restart() {
+         assert!(!start_needs_restart("display_mode"));
++        assert!(!start_needs_restart("ds_trigger_strength"));
+         assert!(!start_needs_restart("panel_shown"));
+         assert!(!start_needs_restart("panel_anything"));
+         assert!(!start_needs_restart("ds_lightbar"));
+diff --git a/docs/controls-and-input.md b/docs/controls-and-input.md
+index 0a5ae7d..080d2b5 100644
+--- a/docs/controls-and-input.md
++++ b/docs/controls-and-input.md
+@@ -87,6 +87,7 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
+    - **USB Audio Haptics (`PadHaptics`)** (`LARP_DS_HAPTICS=1`, default auto): streams the title's `PadHaptics` submix to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint when connected over USB. Channels 1–2 are zeroed, so the **DualSense built-in speaker stays silent**.
+    - **Not with `SDL3.dll`:** the trigger effects and the light bar are sent by larp's own HID reader, which only runs while pads are read through XInput. If `SDL3.dll` is in `Larp\bin\` (or in the folder `LARP_SDL_PATH` names) and starts, SDL becomes the pad source and reads the gamepads it recognizes, a DualSense included, and larp's HID reader is not started, so the triggers and light bar get nothing from the game. `play.log` tells which path is active: `host pads: from SDL <version> (<path>)` means SDL, while `PlayStation pad connected` and `PlayStation pad active: ...` mean the HID reader. To get them, remove or rename `SDL3.dll`, or point `$env:LARP_SDL_PATH` in `launch.ps1` at an empty folder. See #1083 for reading PlayStation pads over HID even with SDL present.
+ 5. **Optional Customization** (live in **`F10 → Controls → Pad`**, or via `Larp\bin\launch.ps1`):
++   - **DualSense trigger intensity** (`LARP_DS_TRIGGER_STRENGTH`): scale adaptive trigger strength live between `Strong` (default), `Medium`, `Weak`, or `Off`
+    - **DualSense light bar** (`LARP_DS_LIGHTBAR`): switch live between `Dynamic (game)`, `Off`, `Blue`, `Red`, `Amber`, `Magenta`, `White` (or set any `#RRGGBB` hex color in env)
+    - **DualSense USB haptics & gain** (`LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`): toggle USB actuator haptics and adjust gain (`0` to `+14 dB`, default `+8 dB`) live in `F10 → Controls`
+    - `$env:LARP_DS_TRIGGER_RUMBLE = 'wall'` (use rigid wall instead of 28–80 Hz vibration for scalar trigger rumble fallback)
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 15b91ca..7725a6b 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -31,6 +31,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_KEYBOARD_DRIVING` | `0`, `1` | `0` | Set `1` for keyboard driving: at the wheel W / S are gas / brake, Shift / Ctrl lean, right / left mouse buttons are LB / RB (build 1.0.2.1). Also `keyboard_driving` in `controls.ini`. |
+ | `LARP_PROMPTS` | `auto`, `playstation`, `keys`, `xbox` | `auto` | In-game button icon style, chosen once at start. `auto` = key caps with `LARP_CONTROLS=mnk` or when no controller is connected, PlayStation symbols if a DualSense/DS4 is connected, otherwise Xbox; `keys` = PC keyboard key caps. |
+ | `LARP_DS_TRIGGERS` | `0`/`off`, `1`/`on`, `2`, `3` | auto (active while a PS pad is connected, including late-connected pads) | `1` forces the title's native PS5 adaptive triggers (`ps5_trigger`), dynamic light bar, R2 vehicle throttle notch, and PS5 rumble curve (build 1.0.2.1); `0` disables all hooks; `2` fixed strong test; `3` PS5 preset demo. Triggers are automatically released (`0x05`) and motors stopped on exit. |
++| `LARP_DS_TRIGGER_STRENGTH` | `strong`, `medium`, `weak`, `off` | `strong` | Live adaptive-trigger force intensity scaling, matching the console trigger effect intensity setting. Also adjustable live in `F10 → Controls`. |
+ | `LARP_DS_TRIGGER_RUMBLE` | `wall` | dynamic vibration (`0x26`) | Scalar trigger rumble fallback style: default uses dynamic 28–80 Hz vibration (`0x26`); set `wall` for rigid feedback (`0x21`). |
+ | `LARP_DS_LIGHTBAR` | `#RRGGBB`, `off`, `blue`, `red`, `amber`, `magenta`, `white` | dynamic (title-controlled) | Overrides the DualSense LED lightbar with a fixed color (or `off` to disable the LED); leave unset to follow the title's live PS5 light bar (police lights, character colors). Also adjustable live in `F10 → Controls`. |
+ | `LARP_DS_HAPTICS` | `0`/`off`, `1`/`on` | auto (starts when a PS pad is connected, including late-connected pads) | Routes the title's `PadHaptics` mixer submix to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint via WASAPI (build 1.0.2.1). Channels 1–2 are zeroed, so the DualSense built-in speaker stays silent. Also toggleable in `F10 → Controls`. |
+diff --git a/locales/de.json b/locales/de.json
+index 666f5f2..01f9a65 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -55,6 +55,9 @@
+         "look.heap.label": "NVIDIA-Shader-Heap",
+         "look.heap.refused": "Nicht geändert: keine Administratorrechte erteilt.",
+         "look.heap.unknown": "Nicht gelesen: kein NVIDIA-Treiber antwortete.",
++        "look.intensity.medium": "Mittel",
++        "look.intensity.strong": "Stark",
++        "look.intensity.weak": "Schwach",
+         "look.lightbar.amber": "Bernstein",
+         "look.lightbar.blue": "Blau",
+         "look.lightbar.dynamic": "Dynamisch (Spiel)",
+@@ -128,6 +131,8 @@
+         "look.start.ds_haptics.label": "DualSense USB-Haptik",
+         "look.start.ds_lightbar.about": "Steuert die DualSense-Lichtleiste sofort: dynamische Spieleffekte, feste Farbe oder LED aus.",
+         "look.start.ds_lightbar.label": "DualSense-Lichtleiste",
++        "look.start.ds_trigger_strength.about": "Skaliert die Stärke der adaptiven DualSense-Trigger live (Stark, Mittel, Schwach oder Aus).",
++        "look.start.ds_trigger_strength.label": "DualSense-Triggerstärke",
+         "look.start.ds_triggers.about": "Sendet die Trigger-Effekte und -Vibration des Spiels an einen DualSense.",
+         "look.start.ds_triggers.label": "Adaptive Trigger des DualSense",
+         "look.start.fg_backend.about": "Wer die von DLSS erzeugten Bilder ausgibt und taktet: larps eigener Taktgeber oder NVIDIA Streamline (gleichmäßigere Bildzeiten). Streamline braucht seine DLLs (sl.interposer.dll und seine Plugins) in einem Ordner streamline neben larp.exe oder dort, wohin LARP_STREAMLINE_DIR zeigt. Gilt ab dem nächsten Start.",
+diff --git a/locales/en.json b/locales/en.json
+index 4ce00f4..44c00e7 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -52,6 +52,9 @@
+         "look.heap.label": "NVIDIA shader heap",
+         "look.heap.refused": "Not changed: Administrator rights were not given.",
+         "look.heap.unknown": "Not read: no NVIDIA driver answered.",
++        "look.intensity.medium": "Medium",
++        "look.intensity.strong": "Strong",
++        "look.intensity.weak": "Weak",
+         "look.lightbar.amber": "Amber",
+         "look.lightbar.blue": "Blue",
+         "look.lightbar.dynamic": "Dynamic (game)",
+@@ -125,6 +128,8 @@
+         "look.start.ds_haptics.label": "DualSense USB haptics",
+         "look.start.ds_lightbar.about": "Controls the DualSense LED light bar live: follow the game’s dynamic light effects, pick a fixed colour, or turn the LED off.",
+         "look.start.ds_lightbar.label": "DualSense light bar",
++        "look.start.ds_trigger_strength.about": "Live strength scaling for DualSense adaptive triggers (Strong, Medium, Weak, or Off), matching the console trigger effect intensity setting.",
++        "look.start.ds_trigger_strength.label": "DualSense trigger intensity",
+         "look.start.ds_triggers.about": "Sends the game’s trigger effects and trigger rumble to a DualSense.",
+         "look.start.ds_triggers.label": "DualSense adaptive triggers",
+         "look.start.fg_backend.about": "Who presents and paces DLSS's generated frames: larp's own pacer, or NVIDIA Streamline (steadier frame times). Streamline needs its DLLs (sl.interposer.dll and its plugins) in a streamline folder beside larp.exe or where LARP_STREAMLINE_DIR says. Takes effect at the next start.",
+diff --git a/locales/es.json b/locales/es.json
+index fe60254..e900e0e 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -53,6 +53,9 @@
+         "look.heap.label": "Memoria de shaders de NVIDIA",
+         "look.heap.refused": "No se cambió: no se dieron permisos de administrador.",
+         "look.heap.unknown": "No leída: ningún controlador de NVIDIA respondió.",
++        "look.intensity.medium": "Media",
++        "look.intensity.strong": "Fuerte",
++        "look.intensity.weak": "Suave",
+         "look.lightbar.amber": "Ámbar",
+         "look.lightbar.blue": "Azul",
+         "look.lightbar.dynamic": "Dinámico (juego)",
+@@ -126,6 +129,8 @@
+         "look.start.ds_haptics.label": "Háptica USB DualSense",
+         "look.start.ds_lightbar.about": "Controla la barra de luz LED del DualSense al instante: sigue los efectos dinámicos del juego, elige un color fijo o apaga el LED.",
+         "look.start.ds_lightbar.label": "Barra de luz DualSense",
++        "look.start.ds_trigger_strength.about": "Escala en vivo la intensidad de los gatillos adaptativos DualSense (Fuerte, Media, Suave o Desactivado).",
++        "look.start.ds_trigger_strength.label": "Intensidad de gatillos DualSense",
+         "look.start.ds_triggers.about": "Envía al DualSense los efectos y la vibración de gatillos del juego.",
+         "look.start.ds_triggers.label": "Gatillos adaptativos del DualSense",
+         "look.start.fg_backend.about": "Quién presenta y reparte los fotogramas generados por DLSS: el reparto propio de larp o NVIDIA Streamline (tiempos de fotograma más estables). Streamline necesita sus DLL (sl.interposer.dll y sus complementos) en una carpeta streamline junto a larp.exe o donde diga LARP_STREAMLINE_DIR. Se aplica en el próximo inicio.",
+diff --git a/locales/fr.json b/locales/fr.json
+index 1df5de2..3d58338 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -55,6 +55,9 @@
+         "look.heap.label": "Tas de shaders NVIDIA",
+         "look.heap.refused": "Non modifié : droits d’administrateur refusés.",
+         "look.heap.unknown": "Non lu : aucun pilote NVIDIA n’a répondu.",
++        "look.intensity.medium": "Moyenne",
++        "look.intensity.strong": "Forte",
++        "look.intensity.weak": "Faible",
+         "look.lightbar.amber": "Ambre",
+         "look.lightbar.blue": "Bleu",
+         "look.lightbar.dynamic": "Dynamique (jeu)",
+@@ -128,6 +131,8 @@
+         "look.start.ds_haptics.label": "Haptique USB DualSense",
+         "look.start.ds_lightbar.about": "Contrôle la barre lumineuse LED de la DualSense en direct : effets dynamiques du jeu, couleur fixe ou LED éteinte.",
+         "look.start.ds_lightbar.label": "Barre lumineuse DualSense",
++        "look.start.ds_trigger_strength.about": "Ajuste en direct l’intensité des gâchettes adaptatives DualSense (Forte, Moyenne, Faible ou Désactivé).",
++        "look.start.ds_trigger_strength.label": "Intensité des gâchettes DualSense",
+         "look.start.ds_triggers.about": "Envoie les effets et vibrations de gâchettes du jeu à une DualSense.",
+         "look.start.ds_triggers.label": "Gâchettes adaptatives DualSense",
+         "look.start.fg_backend.about": "Qui présente et cadence les images générées par DLSS : le cadenceur propre à larp ou NVIDIA Streamline (temps d’image plus réguliers). Streamline a besoin de ses DLL (sl.interposer.dll et ses modules) dans un dossier streamline à côté de larp.exe ou à l’endroit indiqué par LARP_STREAMLINE_DIR. Pris en compte au prochain démarrage.",
+diff --git a/locales/pl.json b/locales/pl.json
+index eace75b..b5f9d3c 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -51,6 +51,9 @@
+         "look.heap.label": "Sterta shaderów NVIDIA",
+         "look.heap.refused": "Nie zmieniono: nie przyznano uprawnień administratora.",
+         "look.heap.unknown": "Nie odczytano: żaden sterownik NVIDIA nie odpowiedział.",
++        "look.intensity.medium": "Średnia",
++        "look.intensity.strong": "Silna",
++        "look.intensity.weak": "Słaba",
+         "look.lightbar.amber": "Bursztynowy",
+         "look.lightbar.blue": "Niebieski",
+         "look.lightbar.dynamic": "Dynamiczny (gra)",
+@@ -124,6 +127,8 @@
+         "look.start.ds_haptics.label": "Haptyka USB DualSense",
+         "look.start.ds_lightbar.about": "Steruje paskiem LED DualSense na żywo: dynamiczne efekty gry, stały kolor lub wyłączona dioda LED.",
+         "look.start.ds_lightbar.label": "Pasek świetlny DualSense",
++        "look.start.ds_trigger_strength.about": "Skaluje na żywo siłę adaptacyjnych spustów DualSense (Silna, Średnia, Słaba lub Wył.).",
++        "look.start.ds_trigger_strength.label": "Siła spustów DualSense",
+         "look.start.ds_triggers.about": "Przesyła efekty spustów i wibracje spustów z gry do kontrolera DualSense.",
+         "look.start.ds_triggers.label": "Adaptacyjne spusty DualSense",
+         "look.start.fg_backend.about": "Co wyświetla klatki generowane przez DLSS i rozkłada je w czasie: własny mechanizm larp albo NVIDIA Streamline (równiejsze czasy klatek). Streamline potrzebuje swoich bibliotek DLL (sl.interposer.dll i jego wtyczek) w folderze streamline obok larp.exe lub w miejscu wskazanym przez LARP_STREAMLINE_DIR. Działa od następnego uruchomienia.",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index e22d1fe..0858f56 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -51,6 +51,9 @@
+         "look.heap.label": "Shader heap da NVIDIA",
+         "look.heap.refused": "Não alterado: os direitos de Administrador não foram concedidos.",
+         "look.heap.unknown": "Não lido: nenhum driver NVIDIA respondeu.",
++        "look.intensity.medium": "Média",
++        "look.intensity.strong": "Forte",
++        "look.intensity.weak": "Fraca",
+         "look.lightbar.amber": "Âmbar",
+         "look.lightbar.blue": "Azul",
+         "look.lightbar.dynamic": "Dinâmico (jogo)",
+@@ -124,6 +127,8 @@
+         "look.start.ds_haptics.label": "Háptica USB DualSense",
+         "look.start.ds_lightbar.about": "Controla a barra de luz LED do DualSense ao vivo: segue os efeitos dinâmicos do jogo, escolhe uma cor fixa ou desliga o LED.",
+         "look.start.ds_lightbar.label": "Barra de luz DualSense",
++        "look.start.ds_trigger_strength.about": "Ajusta ao vivo a intensidade dos gatilhos adaptáveis do DualSense (Forte, Média, Fraca ou Desligado).",
++        "look.start.ds_trigger_strength.label": "Intensidade dos gatilhos DualSense",
+         "look.start.ds_triggers.about": "Envia os efeitos e a vibração dos gatilhos do jogo para um DualSense.",
+         "look.start.ds_triggers.label": "Gatilhos adaptáveis do DualSense",
+         "look.start.fg_backend.about": "Quem apresenta e dá o ritmo aos quadros gerados pelo DLSS: o ritmo próprio do larp ou o NVIDIA Streamline (tempos de quadro mais estáveis). O Streamline precisa de suas DLLs (sl.interposer.dll e seus plugins) em uma pasta streamline ao lado do larp.exe ou onde LARP_STREAMLINE_DIR indicar. Aplicado na próxima inicialização.",
+diff --git a/locales/ru.json b/locales/ru.json
+index 2211f06..d41d6eb 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -49,6 +49,9 @@
+     "look.heap.label": "Shader heap NVIDIA",
+     "look.heap.refused": "Не изменено: права администратора не выданы.",
+     "look.heap.unknown": "Не прочитано: драйвер NVIDIA не ответил.",
++    "look.intensity.medium": "Средняя",
++    "look.intensity.strong": "Сильная",
++    "look.intensity.weak": "Слабая",
+     "look.lightbar.amber": "Янтарный",
+     "look.lightbar.blue": "Синий",
+     "look.lightbar.dynamic": "Динамический (игра)",
+@@ -122,6 +125,8 @@
+     "look.start.ds_haptics.label": "USB-тактильная отдача DualSense",
+     "look.start.ds_lightbar.about": "Управляет световой панелью DualSense на лету: повторять динамическую подсветку игры, выбрать фиксированный цвет или выключить светодиод.",
+     "look.start.ds_lightbar.label": "Световая панель DualSense",
++    "look.start.ds_trigger_strength.about": "Регулировка силы адаптивных курков DualSense на лету (Сильная, Средняя, Слабая или Выкл), как в настройке интенсивности эффекта триггера на консоли.",
++    "look.start.ds_trigger_strength.label": "Сила курков DualSense",
+     "look.start.ds_triggers.about": "Передаёт эффекты и вибрацию курков игры на геймпад DualSense.",
+     "look.start.ds_triggers.label": "Адаптивные курки DualSense",
+     "look.start.fg_backend.about": "Кто выводит и синхронизирует кадры DLSS FG: собственный пейсер larp или NVIDIA Streamline (ровнее фреймтаймы). Для Streamline нужны его DLL (sl.interposer.dll и плагины) в папке streamline рядом с larp.exe или по пути LARP_STREAMLINE_DIR. Применяется при следующем запуске.",
+diff --git a/locales/tr.json b/locales/tr.json
+index 4093f0c..38cd841 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -52,6 +52,9 @@
+         "look.heap.label": "NVIDIA gölgelendirici yığını",
+         "look.heap.refused": "Değiştirilmedi: yönetici izni verilmedi.",
+         "look.heap.unknown": "Okunamadı: hiçbir NVIDIA sürücüsü yanıt vermedi.",
++        "look.intensity.medium": "Orta",
++        "look.intensity.strong": "Güçlü",
++        "look.intensity.weak": "Hafif",
+         "look.lightbar.amber": "Kehribar",
+         "look.lightbar.blue": "Mavi",
+         "look.lightbar.dynamic": "Dinamik (oyun)",
+@@ -125,6 +128,8 @@
+         "look.start.ds_haptics.label": "DualSense USB haptics",
+         "look.start.ds_lightbar.about": "DualSense LED ışık barını canlı ayarlar: oyunun dinamik ışık efektlerini takip eder, sabit renk seçer veya LED’i kapatır.",
+         "look.start.ds_lightbar.label": "DualSense ışık barı",
++        "look.start.ds_trigger_strength.about": "DualSense uyarlanabilir tetik direnci şiddetini canlı ölçekler (Güçlü, Orta, Hafif veya Kapalı).",
++        "look.start.ds_trigger_strength.label": "DualSense tetik şiddeti",
+         "look.start.ds_triggers.about": "Oyunun tetik efektlerini ve titreşimini DualSense’e gönderir.",
+         "look.start.ds_triggers.label": "DualSense uyarlanabilir tetikleri",
+         "look.start.fg_backend.about": "DLSS’in ürettiği kareleri kimin sunduğu ve ritmini kimin verdiği: larp’ın kendi ritim ayarlayıcısı veya NVIDIA Streamline (daha dengeli kare süreleri). Streamline’ın DLL’lerine (sl.interposer.dll ve eklentileri) larp.exe’nin yanındaki bir streamline klasöründe veya LARP_STREAMLINE_DIR’in gösterdiği yerde ihtiyacı vardır. Bir sonraki başlatmada uygulanır.",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index bafc0c3..c040ed3 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -55,6 +55,9 @@
+         "look.heap.label": "NVIDIA 着色器堆",
+         "look.heap.refused": "未更改：未授予管理员权限。",
+         "look.heap.unknown": "未读取：没有 NVIDIA 驱动程序响应。",
++        "look.intensity.medium": "中",
++        "look.intensity.strong": "强",
++        "look.intensity.weak": "弱",
+         "look.lightbar.amber": "琥珀色",
+         "look.lightbar.blue": "蓝色",
+         "look.lightbar.dynamic": "动态（游戏）",
+@@ -128,6 +131,8 @@
+         "look.start.ds_haptics.label": "DualSense USB 触觉反馈",
+         "look.start.ds_lightbar.about": "实时控制 DualSense LED 灯条：跟随游戏动态灯效、选择固定颜色或关闭 LED。",
+         "look.start.ds_lightbar.label": "DualSense 灯条",
++        "look.start.ds_trigger_strength.about": "实时调节 DualSense 自适应扳机阻力强度（强、中、弱或关闭）。",
++        "look.start.ds_trigger_strength.label": "DualSense 扳机强度",
+         "look.start.ds_triggers.about": "将游戏的扳机效果和扳机震动发送到 DualSense。",
+         "look.start.ds_triggers.label": "DualSense 自适应扳机",
+         "look.start.fg_backend.about": "由谁呈现并控制 DLSS 生成帧的节奏：larp 自带的节奏控制，或 NVIDIA Streamline（帧时间更稳定）。Streamline 需要其 DLL（sl.interposer.dll 及其插件）位于 larp.exe 旁的 streamline 文件夹，或 LARP_STREAMLINE_DIR 指向的位置。下次启动时生效。",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index 323e150..20e6a87 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -54,6 +54,9 @@
+         "look.heap.label": "NVIDIA 著色器堆積",
+         "look.heap.refused": "未變更：未授予系統管理員權限。",
+         "look.heap.unknown": "未讀取：沒有 NVIDIA 驅動程式回應。",
++        "look.intensity.medium": "中",
++        "look.intensity.strong": "強",
++        "look.intensity.weak": "弱",
+         "look.lightbar.amber": "琥珀色",
+         "look.lightbar.blue": "藍色",
+         "look.lightbar.dynamic": "動態（遊戲）",
+@@ -127,6 +130,8 @@
+         "look.start.ds_haptics.label": "DualSense USB 觸覺回饋",
+         "look.start.ds_lightbar.about": "即時控制 DualSense LED 燈條：跟隨遊戲動態燈效、選擇固定顏色或關閉 LED。",
+         "look.start.ds_lightbar.label": "DualSense 燈條",
++        "look.start.ds_trigger_strength.about": "即時調整 DualSense 自適應扳機阻力強度（強、中、弱或關閉）。",
++        "look.start.ds_trigger_strength.label": "DualSense 扳機強度",
+         "look.start.ds_triggers.about": "將遊戲的扳機效果與扳機震動傳送到 DualSense。",
+         "look.start.ds_triggers.label": "DualSense 自適應扳機",
+         "look.start.fg_backend.about": "由誰呈現並控制 DLSS 生成影格的節奏：larp 自帶的節奏控制，或 NVIDIA Streamline（影格時間更穩定）。Streamline 需要其 DLL（sl.interposer.dll 及其外掛）位於 larp.exe 旁的 streamline 資料夾，或 LARP_STREAMLINE_DIR 指向的位置。下次啟動時生效。",

@@ -1,0 +1,430 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index ebc492b..aa1b70b 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -146,13 +146,10 @@ pub fn run(
+     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
+     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+     {
+-        let prompts_env = std::env::var("LARP_PROMPTS").ok();
+-        let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+-        let style = match env_lc.as_deref() {
+-            Some("xbox") => None,
+-            Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
+-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
+-            _ => auto_prompt_style(),
++        let style = match prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref()) {
++            PromptsAsked::Auto => auto_prompt_style(),
++            PromptsAsked::Xbox => None,
++            PromptsAsked::Forced(style) => Some(style),
+         };
+         if let Some(style) = style {
+             let label = match style {
+@@ -598,6 +595,39 @@ impl LoaderLock {
+     }
+ }
+ 
++/// What `LARP_PROMPTS` asks for.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum PromptsAsked {
++    /// `auto`, and unset, empty or unknown: chosen at start.
++    Auto,
++    /// `xbox`: the title's own prompts.
++    Xbox,
++    /// `playstation` (`ps`, `dualsense`) or `keys` (`keycaps`, `keyboard`, `kb`).
++    Forced(larp_game::prompts::Style),
++}
++
++/// `LARP_PROMPTS`, as [`larp_core::switch::word`] reads it.
++fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
++    use larp_game::prompts::Style;
++    let words = [
++        "auto",
++        "playstation",
++        "ps",
++        "dualsense",
++        "keys",
++        "keycaps",
++        "keyboard",
++        "kb",
++        "xbox",
++    ];
++    match larp_core::switch::word_in("LARP_PROMPTS", value, &words) {
++        Some("xbox") => PromptsAsked::Xbox,
++        Some("playstation" | "ps" | "dualsense") => PromptsAsked::Forced(Style::PlayStation),
++        Some("keys" | "keycaps" | "keyboard" | "kb") => PromptsAsked::Forced(Style::KeyCaps),
++        _ => PromptsAsked::Auto,
++    }
++}
++
+ /// The prompt style `LARP_PROMPTS=auto` picks, once at start: key caps when
+ /// mouse & keyboard is asked for (`LARP_CONTROLS=mnk`) or no controller is
+ /// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
+@@ -648,9 +678,32 @@ fn pick_prompt_style(
+ 
+ #[cfg(test)]
+ mod prompt_style_tests {
+-    use super::pick_prompt_style;
++    use super::{PromptsAsked, pick_prompt_style, prompts_asked};
+     use larp_game::prompts::Style;
+     use larp_hle::modules::gameinput::mouse::ControlsMode;
++    use std::ffi::OsStr;
++
++    #[test]
++    fn prompts_variable_maps_each_word_to_its_style() {
++        let asked = |v: &str| prompts_asked(Some(OsStr::new(v)));
++        assert_eq!(prompts_asked(None), PromptsAsked::Auto, "unset");
++        assert_eq!(asked("auto"), PromptsAsked::Auto);
++        assert_eq!(asked("xbox"), PromptsAsked::Xbox);
++        for v in ["playstation", "ps", "dualsense", " PS "] {
++            assert_eq!(asked(v), PromptsAsked::Forced(Style::PlayStation), "{v:?}");
++        }
++        for v in ["keys", "keycaps", "keyboard", "kb", "Keys\r"] {
++            assert_eq!(asked(v), PromptsAsked::Forced(Style::KeyCaps), "{v:?}");
++        }
++    }
++
++    #[test]
++    fn prompts_variable_reads_empty_and_unknown_as_auto() {
++        for v in ["", "key", "playstation5", "1"] {
++            let asked = prompts_asked(Some(OsStr::new(v)));
++            assert_eq!(asked, PromptsAsked::Auto, "{v:?}");
++        }
++    }
+ 
+     #[test]
+     fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
+diff --git a/crates/larp-core/src/switch.rs b/crates/larp-core/src/switch.rs
+index f3ce4be..7ea53d6 100644
+--- a/crates/larp-core/src/switch.rs
++++ b/crates/larp-core/src/switch.rs
+@@ -1,9 +1,11 @@
+-//! On/off switches read from the environment.
++//! On/off switches, and variables that take one of a few words, read from
++//! the environment.
+ //!
+-//! The words: `1`, `on`, `true` and `yes` turn a switch on; `0`, `off`,
+-//! `false`, `no` and an empty value turn it off. Case is ignored, and so is
+-//! surrounding whitespace, which cmd keeps: `set LARP_X=0 && ...` stores
+-//! `"0 "`. Any other value turns the switch on, with a warning.
++//! The switch words: `1`, `on`, `true` and `yes` turn a switch on; `0`,
++//! `off`, `false`, `no` and an empty value turn it off. Any other value turns
++//! the switch on, with a warning. A word variable ([`word`]) takes one of the
++//! words its reader lists. Both ignore case, and surrounding whitespace,
++//! which cmd keeps: `set LARP_X=0 && ...` stores `"0 "`.
+ 
+ use std::ffi::OsStr;
+ 
+@@ -28,6 +30,31 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
+     }
+ }
+ 
++/// Read the word variable `name` from the environment: the one of `words`
++/// it is set to, `None` when unset or empty, and `None` with a warning for
++/// any other value (the caller decides what `None` means). Each call reads the variable again and warns again, so
++/// a caller that needs a fixed answer caches it.
++pub fn word<'a>(name: &str, words: &[&'a str]) -> Option<&'a str> {
++    word_in(name, std::env::var_os(name).as_deref(), words)
++}
++
++/// Read a word variable from a value already read, as [`word`] does; `name`
++/// is only for the warning. For a reader that keeps its own value parser.
++pub fn word_in<'a>(name: &str, value: Option<&OsStr>, words: &[&'a str]) -> Option<&'a str> {
++    let raw = value?;
++    let lossy = raw.to_string_lossy();
++    let said = lossy.trim();
++    if said.is_empty() {
++        return None;
++    }
++    let found = words.iter().copied().find(|w| w.eq_ignore_ascii_case(said));
++    if found.is_none() {
++        let list = words.join(", ");
++        tracing::warn!("{name}: {raw:?} is none of {list}; ignored");
++    }
++    found
++}
++
+ /// What a switch's raw value says.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Said<'a> {
+@@ -51,7 +78,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{Said, said, value_on};
++    use super::{Said, said, value_on, word_in};
+     use std::ffi::OsStr;
+ 
+     fn said_str(value: &str) -> Said<'_> {
+@@ -103,4 +130,65 @@ mod tests {
+         assert!(on(Some("1")), "\"1\"");
+         assert!(on(Some("garbage")), "an unknown word reads as on");
+     }
++
++    const WORDS: &[&str] = &["fast", "title", "free"];
++
++    fn word_str(value: &str) -> Option<&'static str> {
++        word_in("LARP_TEST", Some(OsStr::new(value)), WORDS)
++    }
++
++    #[test]
++    fn word_unset_and_empty_are_none() {
++        assert_eq!(word_in("LARP_TEST", None, WORDS), None, "unset");
++        for value in ["", " ", "\r\n"] {
++            assert_eq!(word_str(value), None, "{value:?} reads as unset");
++        }
++    }
++
++    #[test]
++    fn word_finds_each_listed_word_whatever_its_case_and_padding() {
++        for (value, word) in [
++            ("fast", "fast"),
++            ("title", "title"),
++            ("free", "free"),
++            ("FREE", "free"),
++            ("FAST", "fast"),
++            ("Title", "title"),
++            (" free ", "free"),
++            ("free\r", "free"),
++        ] {
++            assert_eq!(word_str(value), Some(word), "{value:?} should be {word:?}");
++        }
++    }
++
++    #[test]
++    fn word_reads_other_values_as_unset() {
++        // `fre` and `freely` are near the word `free`; `1` is a switch word,
++        // not one of these.
++        for value in ["fre", "freely", "fast title", "\"free\"", "1", "0"] {
++            assert_eq!(word_str(value), None, "{value:?} should not be a word");
++        }
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn word_reads_a_value_that_is_not_utf8_as_unset() {
++        use std::os::unix::ffi::OsStrExt;
++        let value = OsStr::from_bytes(b"fre\xffe");
++        assert_eq!(word_in("LARP_TEST", Some(value), WORDS), None);
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn word_reads_a_value_that_is_not_utf16_text_as_unset() {
++        use std::os::windows::ffi::OsStringExt;
++        // `free` with a lone surrogate in it.
++        let value = std::ffi::OsString::from_wide(&[0x66, 0x72, 0xD800, 0x65, 0x65]);
++        assert_eq!(word_in("LARP_TEST", Some(&value), WORDS), None);
++    }
++
++    #[test]
++    fn word_with_no_words_reads_everything_as_unset() {
++        assert_eq!(word_in("LARP_TEST", Some(OsStr::new("fast")), &[]), None);
++    }
+ }
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 10a8132..0ddf48b 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1036,8 +1036,10 @@ pub fn prepare() -> Result<String, String> {
+     ))
+ }
+ 
++/// `LARP_DLSS_JITTER=negate`, as [`larp_core::switch::word`] reads it.
+ fn parse_negate_jitter(value: Option<&str>) -> bool {
+-    value.is_some_and(|value| value.trim() == "negate")
++    let value = value.map(std::ffi::OsStr::new);
++    larp_core::switch::word_in("LARP_DLSS_JITTER", value, &["negate"]).is_some()
+ }
+ 
+ /// The title's mode pick went through the detour: `picked` is what the
+@@ -1798,7 +1800,13 @@ mod tests {
+         assert!(!parse_negate_jitter(None));
+         assert!(!parse_negate_jitter(Some("")));
+         assert!(!parse_negate_jitter(Some("on")));
+-        assert!(!parse_negate_jitter(Some("NEGATE")));
++        assert!(!parse_negate_jitter(Some("negated")));
++    }
++
++    #[test]
++    fn negate_jitter_word_ignores_case() {
++        assert!(parse_negate_jitter(Some("NEGATE")));
++        assert!(parse_negate_jitter(Some(" Negate\r")));
+     }
+ 
+     #[test]
+diff --git a/crates/larp-gpu/src/slfg.rs b/crates/larp-gpu/src/slfg.rs
+index ea8a4fd..ebe5c9e 100644
+--- a/crates/larp-gpu/src/slfg.rs
++++ b/crates/larp-gpu/src/slfg.rs
+@@ -77,10 +77,7 @@ macro_rules! once {
+ pub fn backend_streamline() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| {
+-        let on = std::env::var("LARP_FG_BACKEND")
+-            .ok()
+-            .map(|v| v.trim().to_ascii_lowercase())
+-            .is_some_and(|v| v == "streamline" || v == "sl");
++        let on = asks_streamline(std::env::var_os("LARP_FG_BACKEND").as_deref());
+         if on {
+             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
+         }
+@@ -88,6 +85,14 @@ pub fn backend_streamline() -> bool {
+     })
+ }
+ 
++/// `LARP_FG_BACKEND` names Streamline (`streamline` or `sl`), as
++/// [`larp_core::switch::word`] reads it.
++fn asks_streamline(value: Option<&std::ffi::OsStr>) -> bool {
++    let backends = ["ngx", "streamline", "sl"];
++    let backend = larp_core::switch::word_in("LARP_FG_BACKEND", value, &backends);
++    matches!(backend, Some("streamline" | "sl"))
++}
++
+ /// [`prefer`] was called.
+ static PREFERRED: AtomicBool = AtomicBool::new(false);
+ 
+@@ -1012,6 +1017,19 @@ pub(crate) fn line(frames: f64) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn backend_variable_asks_streamline_only_by_its_names() {
++        let asks = |v: &str| asks_streamline(Some(std::ffi::OsStr::new(v)));
++        assert!(asks("streamline"));
++        assert!(asks("sl"));
++        assert!(asks("SL"));
++        assert!(asks(" Streamline\r"));
++        assert!(!asks_streamline(None), "unset");
++        for v in ["ngx", "NGX", "", "streamlin", "1"] {
++            assert!(!asks(v), "{v:?}");
++        }
++    }
++
+     #[test]
+     fn plugin_search_paths_includes_distinct_dlss_folder_second() {
+         let sl = Path::new(r"C:\Larp\bin\streamline");
+diff --git a/crates/larp-hle/src/modules/bink.rs b/crates/larp-hle/src/modules/bink.rs
+index b8a03e3..5e09135 100644
+--- a/crates/larp-hle/src/modules/bink.rs
++++ b/crates/larp-hle/src/modules/bink.rs
+@@ -52,21 +52,13 @@ const INTRO: (u32, u32, u32) = (3840, 2160, 450);
+ /// Whether the first movie has been looked at ([`Mode::Intro`]).
+ static FIRST_SEEN: AtomicBool = AtomicBool::new(false);
+ 
++/// `LARP_SKIP_BINK` (`0`, `1` or `all`), as [`larp_core::switch::word`]
++/// reads it.
+ fn parse_mode(value: Option<&OsStr>) -> Mode {
+-    let Some(value) = value.and_then(OsStr::to_str) else {
+-        return Mode::Off;
+-    };
+-    match value.trim() {
+-        "" | "0" => Mode::Off,
+-        "1" => Mode::NotLooping,
+-        v if v.eq_ignore_ascii_case("all") => Mode::All,
+-        v => {
+-            tracing::warn!(
+-                value = v,
+-                "LARP_SKIP_BINK: expected 1 or all; not skipping"
+-            );
+-            Mode::Off
+-        }
++    match larp_core::switch::word_in("LARP_SKIP_BINK", value, &["0", "1", "all"]) {
++        Some("1") => Mode::NotLooping,
++        Some("all") => Mode::All,
++        _ => Mode::Off,
+     }
+ }
+ 
+diff --git a/crates/larp-hle/src/modules/gameinput/playstation.rs b/crates/larp-hle/src/modules/gameinput/playstation.rs
+index de940a2..5328e46 100644
+--- a/crates/larp-hle/src/modules/gameinput/playstation.rs
++++ b/crates/larp-hle/src/modules/gameinput/playstation.rs
+@@ -414,8 +414,10 @@ pub(super) fn set_levels(left: f32, right: f32) {
+     };
+ }
+ 
++/// `LARP_DS_TRIGGER_RUMBLE=wall`, as [`larp_core::switch::word`] reads it.
+ fn parse_wall_mode(raw: Option<&str>) -> bool {
+-    raw.is_some_and(|v| v.trim().eq_ignore_ascii_case("wall"))
++    let raw = raw.map(std::ffi::OsStr::new);
++    larp_core::switch::word_in("LARP_DS_TRIGGER_RUMBLE", raw, &["wall"]).is_some()
+ }
+ 
+ fn trigger_rumble_wall() -> bool {
+diff --git a/crates/larp-hle/src/modules/placement.rs b/crates/larp-hle/src/modules/placement.rs
+index e05e530..a775d20 100644
+--- a/crates/larp-hle/src/modules/placement.rs
++++ b/crates/larp-hle/src/modules/placement.rs
+@@ -230,7 +230,7 @@ fn better() -> Option<u64> {
+ }
+ 
+ /// What `LARP_CORES` asks for (the module's text).
+-#[derive(Clone, Copy, PartialEq)]
++#[derive(Clone, Copy, Debug, PartialEq)]
+ enum Mode {
+     Fast,
+     Title,
+@@ -241,15 +241,7 @@ enum Mode {
+ fn mode() -> Mode {
+     static MODE: OnceLock<Mode> = OnceLock::new();
+     *MODE.get_or_init(|| {
+-        let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
+-            Ok("title") => Mode::Title,
+-            Ok("free") => Mode::Free,
+-            Ok("fast") | Err(_) => Mode::Fast,
+-            Ok(other) => {
+-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
+-                Mode::Fast
+-            }
+-        };
++        let mode = parse_mode(std::env::var_os("LARP_CORES").as_deref());
+         if mode == Mode::Free {
+             tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
+         }
+@@ -257,6 +249,16 @@ fn mode() -> Mode {
+     })
+ }
+ 
++/// `LARP_CORES` (`fast`, `title` or `free`), as [`larp_core::switch::word`]
++/// reads it: anything else is [`Mode::Fast`].
++fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
++    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "title", "free"]) {
++        Some("title") => Mode::Title,
++        Some("free") => Mode::Free,
++        _ => Mode::Fast,
++    }
++}
++
+ /// Reads the mode and, in [`Mode::Fast`], which processors threads are
+ /// bound to, and has the layer's frame threads bound as they start. Called
+ /// once, before any title code runs.
+@@ -546,7 +548,27 @@ pub(crate) fn module() -> HleModule {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{CONSOLE_PROCESSORS, largest_cache_mask};
++    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
++    use std::ffi::OsStr;
++
++    #[test]
++    fn cores_mode_reads_each_word_whatever_its_case() {
++        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
++        assert_eq!(parse_mode(None), Mode::Fast, "unset");
++        assert_eq!(mode("fast"), Mode::Fast);
++        assert_eq!(mode("title"), Mode::Title);
++        assert_eq!(mode("free"), Mode::Free);
++        assert_eq!(mode("FREE"), Mode::Free);
++        assert_eq!(mode(" Title\r"), Mode::Title);
++    }
++
++    #[test]
++    fn cores_mode_reads_empty_and_other_values_as_fast() {
++        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
++        for value in ["", " ", "fre", "freely", "1"] {
++            assert_eq!(mode(value), Mode::Fast, "{value:?}");
++        }
++    }
+ 
+     #[test]
+     fn symmetric_l3_domains_choose_one_console_sized_domain() {

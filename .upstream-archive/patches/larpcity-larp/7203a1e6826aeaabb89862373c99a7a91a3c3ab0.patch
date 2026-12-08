@@ -1,0 +1,4354 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index c44ef93..3b1df5e 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -116,6 +116,9 @@ pub(crate) struct Host {
+     /// With `LARP_D3D12_DEBUG` on: the debug layer's messages.
+     messages: Option<ID3D12InfoQueue>,
+     presenter: Mutex<Option<Presenter>>,
++    /// Per-host-queue stack of open PIX `BeginEvent` scopes tagged by
++    /// originating title queue owner ID (`GRAPHICS` / `COMPUTE`).
++    pix_queue_events: [Mutex<crate::pix::QueueEventStack>; 2],
+     /// The adapter the device is on, for its memory budget
+     /// ([`Host::video_memory`]); `None` if the system does not name it.
+     adapter: Option<IDXGIAdapter3>,
+@@ -2027,7 +2030,7 @@ fn vkd3d_reports_faults() -> Option<String> {
+ /// behaves as before: nothing executes).
+ static HOST: OnceLock<Option<Host>> = OnceLock::new();
+ 
+-fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
++pub(crate) fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
+     cell.get().and_then(Option::as_ref)
+ }
+ 
+@@ -2037,6 +2040,10 @@ pub(crate) fn host_if_initialized() -> Option<&'static Host> {
+     initialized(&HOST)
+ }
+ 
++pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
++    &HOST
++}
++
+ pub(crate) fn host() -> Option<&'static Host> {
+ 
+     HOST.get_or_init(|| match create() {
+@@ -2337,6 +2344,9 @@ fn create() -> windows::core::Result<Host> {
+         // PIX can also launch this process with the GPU capturer already loaded.
+         let pix = native
+             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
++        if pix || (native && GetModuleHandleW(w!("WinPixTimingCapturer.dll")).is_ok()) {
++            crate::pix::mark_attached();
++        }
+         let device = create_host_device()?;
+         // Before anything else has a static sampler.
+         crate::pipeline::samplers::prime(&device);
+@@ -2413,6 +2423,7 @@ fn create() -> windows::core::Result<Host> {
+             rtv_size,
+             messages,
+             presenter: Mutex::new(None),
++            pix_queue_events: [Mutex::default(), Mutex::default()],
+             adapter,
+         })
+     }
+@@ -2667,6 +2678,8 @@ pub(crate) struct HostList {
+     /// (for device-removed data without marker texts), with the host GPU
+     /// range a copy reads.
+     notes: Mutex<Vec<Note>>,
++    /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
++    pix_depth: std::sync::atomic::AtomicU32,
+     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
+     /// and at the end, and where they are read back.
+     #[cfg(feature = "diagnostics")]
+@@ -7041,6 +7054,7 @@ impl Host {
+                 queries: crate::query::OnList::default(),
+                 zones: crate::cardzones::OnList::default(),
+                 notes: Mutex::default(),
++                pix_depth: std::sync::atomic::AtomicU32::new(0),
+                 #[cfg(feature = "diagnostics")]
+                 stamps: OnceLock::new(),
+                 #[cfg(feature = "diagnostics")]
+@@ -9321,6 +9335,91 @@ impl Host {
+         }
+     }
+ 
++    /// Records a PIX `SetMarker` onto the host command queue for `kind`.
++    pub(crate) fn queue_pix_set_marker(&self, kind: u32, name: &str) {
++        let queue = crate::queues::for_kind(kind);
++        let _guard = self.pix_queue_events[queue]
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        crate::pix::with_utf16_nul(name, |wide| {
++            // SAFETY: valid host queue; the runtime copies the UTF-16LE buffer on record.
++            unsafe {
++                self.queues[queue].SetMarker(
++                    crate::pix::METADATA_UNICODE,
++                    Some(wide.as_ptr().cast()),
++                    (wide.len() * 2) as u32,
++                );
++            }
++        });
++    }
++
++    fn queue_begin_event_raw(host_queue: &ID3D12CommandQueue, name: &str) {
++        crate::pix::with_utf16_nul(name, |wide| {
++            // SAFETY: valid host queue; the runtime copies the UTF-16LE buffer on record.
++            unsafe {
++                host_queue.BeginEvent(
++                    crate::pix::METADATA_UNICODE,
++                    Some(wide.as_ptr().cast()),
++                    (wide.len() * 2) as u32,
++                );
++            }
++        });
++    }
++
++    fn queue_end_event_raw(host_queue: &ID3D12CommandQueue) {
++        // SAFETY: valid host queue with a matching open BeginEvent on this host queue.
++        unsafe { host_queue.EndEvent() };
++    }
++
++    /// Records a PIX `BeginEvent` onto the host command queue for `kind`,
++    /// tracking the scope (or rejected overflow depth) under `owner` in
++    /// [`crate::pix::QueueEventStack`].
++    pub(crate) fn queue_pix_begin_event(
++        &self,
++        kind: u32,
++        owner: u64,
++        name: &str,
++    ) -> crate::pix::BeginOutcome {
++        let queue = crate::queues::for_kind(kind);
++        let host_queue = &self.queues[queue];
++        let mut stack = self.pix_queue_events[queue]
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        stack.begin(owner, name, |n| Self::queue_begin_event_raw(host_queue, n))
++    }
++
++    /// Closes the newest open PIX `BeginEvent` owned by `owner` on the host
++    /// command queue for `kind`, consuming any rejected overflow depth before
++    /// unwinding tracked host scopes.
++    pub(crate) fn queue_pix_end_event(&self, kind: u32, owner: u64) {
++        let queue = crate::queues::for_kind(kind);
++        let host_queue = &self.queues[queue];
++        let mut stack = self.pix_queue_events[queue]
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        stack.end(
++            owner,
++            |n| Self::queue_begin_event_raw(host_queue, n),
++            || Self::queue_end_event_raw(host_queue),
++        );
++    }
++
++    /// Clears overflow state and closes every open PIX `BeginEvent` owned by a
++    /// dropped title queue `owner` on the host command queue for `kind`,
++    /// keeping other queues' scopes intact.
++    pub(crate) fn queue_pix_drop_owner(&self, kind: u32, owner: u64) {
++        let queue = crate::queues::for_kind(kind);
++        let host_queue = &self.queues[queue];
++        let mut stack = self.pix_queue_events[queue]
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        stack.drop_owner(
++            owner,
++            |n| Self::queue_begin_event_raw(host_queue, n),
++            || Self::queue_end_event_raw(host_queue),
++        );
++    }
++
+     /// Signals host queue `queue`'s fence behind what was sent to it: the
+     /// value (`submitted` is the submission lock's).
+     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
+@@ -10883,6 +10982,11 @@ impl HostList {
+         // After everything else the list records.
+         self.own_back();
+         crate::cardzones::close(self);
++        let open = self.pix_depth.swap(0, Ordering::Relaxed);
++        for _ in 0..open {
++            // SAFETY: an open host list; balances open BeginEvent calls before Close.
++            unsafe { self.list.EndEvent() };
++        }
+         #[cfg(feature = "diagnostics")]
+         if let Some((heap, back)) = self.stamps() {
+             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
+@@ -10998,6 +11102,7 @@ impl HostList {
+             (c.1, c.2) = (0, false);
+         }
+         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
++        self.pix_depth.store(0, Ordering::Relaxed);
+         {
+             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+             (scratch.current, scratch.used) = (0, 0);
+@@ -11409,6 +11514,71 @@ impl HostList {
+             .push((what, range));
+     }
+ 
++    /// Records a title PIX `SetMarker` with UTF-16LE NUL-terminated `name`.
++    /// Under `LARP_D3D12_DRED`, keeps `notes` (and timestamp stamps) aligned
++    /// with D3D12's `D3D12_AUTO_BREADCRUMB_OP_SETMARKER` breadcrumb history.
++    pub(crate) fn pix_set_marker(&self, name: &str) {
++        let notes = dred_on().then(|| self.notes.lock().unwrap_or_else(|e| e.into_inner()));
++        let text = if let Some(_notes) = notes.as_ref() {
++            #[cfg(feature = "diagnostics")]
++            {
++                let at = _notes.len() as u32;
++                if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
++                    // SAFETY: an open list and our query heap.
++                    unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
++                }
++            }
++            std::borrow::Cow::Owned(format!("pix: {name}"))
++        } else {
++            std::borrow::Cow::Borrowed(name)
++        };
++        crate::pix::with_utf16_nul(&text, |wide| {
++            // SAFETY: an open host list; the runtime copies the UTF-16LE buffer on record.
++            unsafe {
++                self.list.SetMarker(
++                    crate::pix::METADATA_UNICODE,
++                    Some(wide.as_ptr().cast()),
++                    (wide.len() * 2) as u32,
++                );
++            }
++        });
++        if let Some(mut notes) = notes {
++            notes.push((text.into_owned(), None));
++        }
++    }
++
++    /// Records a title PIX `BeginEvent` with UTF-16LE NUL-terminated `name`.
++    pub(crate) fn pix_begin_event(&self, name: &str) {
++        crate::pix::with_utf16_nul(name, |wide| {
++            // SAFETY: an open host list; the runtime copies the UTF-16LE buffer on record.
++            unsafe {
++                self.list.BeginEvent(
++                    crate::pix::METADATA_UNICODE,
++                    Some(wide.as_ptr().cast()),
++                    (wide.len() * 2) as u32,
++                );
++            }
++        });
++        self.pix_depth.fetch_add(1, Ordering::Relaxed);
++    }
++
++    /// Records a matching PIX `EndEvent` if an open PIX `BeginEvent` exists on this list.
++    pub(crate) fn pix_end_event(&self) {
++        if self
++            .pix_depth
++            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1))
++            .is_ok()
++        {
++            // SAFETY: an open host list with a matching open BeginEvent on this list.
++            unsafe { self.list.EndEvent() };
++        }
++    }
++
++    #[cfg(test)]
++    pub(crate) fn pix_depth(&self) -> u32 {
++        self.pix_depth.load(Ordering::Relaxed)
++    }
++
+     /// A submission takes this host list for a title list holding `repeat`.
+     pub(crate) fn mark(&self, repeat: Repeat) {
+         let bits = u8::from(repeat.syncs) | (u8::from(repeat.again) << 1) | (u8::from(repeat.worked) << 2);
+@@ -16134,3 +16304,290 @@ mod initialized_host_tests {
+         assert_eq!(initialized(&cell), Some(&7));
+     }
+ }
++
++#[cfg(test)]
++pub(crate) mod pix_test_support {
++    use super::*;
++    use std::ffi::c_void;
++    use std::mem::{offset_of, size_of};
++    use std::sync::Arc;
++
++    #[derive(Clone, Debug, PartialEq, Eq)]
++    pub(crate) enum MockListPixOp {
++        SetMarker(String),
++        BeginEvent(String),
++        EndEvent,
++        Close,
++    }
++
++    const VTBL_SLOTS: usize = size_of::<ID3D12GraphicsCommandList7_Vtbl>() / size_of::<*const ()>();
++    const SLOT_ADD_REF: usize = 1;
++    const SLOT_RELEASE: usize = 2;
++    const SLOT_CLOSE: usize =
++        offset_of!(ID3D12GraphicsCommandList_Vtbl, Close) / size_of::<*const ()>();
++    const SLOT_OM_SET_RENDER_TARGETS: usize =
++        offset_of!(ID3D12GraphicsCommandList_Vtbl, OMSetRenderTargets) / size_of::<*const ()>();
++    const SLOT_SET_MARKER: usize =
++        offset_of!(ID3D12GraphicsCommandList_Vtbl, SetMarker) / size_of::<*const ()>();
++    const SLOT_BEGIN_EVENT: usize =
++        offset_of!(ID3D12GraphicsCommandList_Vtbl, BeginEvent) / size_of::<*const ()>();
++    const SLOT_END_EVENT: usize =
++        offset_of!(ID3D12GraphicsCommandList_Vtbl, EndEvent) / size_of::<*const ()>();
++
++    #[repr(C)]
++    struct MockD3D12List {
++        vtbl: *const [*const (); VTBL_SLOTS],
++        refs: AtomicU32,
++        ops: Arc<Mutex<Vec<MockListPixOp>>>,
++        failures: Arc<Mutex<Vec<String>>>,
++    }
++
++    pub(crate) struct MockListLog {
++        pub(crate) ops: Arc<Mutex<Vec<MockListPixOp>>>,
++        pub(crate) failures: Arc<Mutex<Vec<String>>>,
++    }
++
++    static UNEXPECTED_MOCK_CALLS: AtomicU32 = AtomicU32::new(0);
++
++    impl MockListLog {
++        pub(crate) fn assert_no_failures(&self) {
++            let failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
++            assert!(
++                failures.is_empty(),
++                "mock D3D12 command list failures: {failures:?}"
++            );
++            assert_eq!(
++                UNEXPECTED_MOCK_CALLS.load(Ordering::Relaxed),
++                0,
++                "unexpected D3D12 command list vtable call in unit test"
++            );
++        }
++    }
++
++    fn decode_wide_arg(metadata: u32, data: *const c_void, size: u32) -> Result<String, String> {
++        if metadata != 0 {
++            return Err(format!(
++                "host list must forward UTF-16LE (metadata 0), got {metadata}"
++            ));
++        }
++        if data.is_null() || size < 2 || !size.is_multiple_of(2) {
++            return Err(format!(
++                "invalid wide marker buffer: is_null={}, size={size}",
++                data.is_null()
++            ));
++        }
++        // SAFETY: checked non-null and even `size >= 2` matching UTF-16LE buffer.
++        let units = unsafe { std::slice::from_raw_parts(data.cast::<u16>(), (size / 2) as usize) };
++        let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
++        Ok(String::from_utf16_lossy(&units[..end]))
++    }
++
++    unsafe extern "system" fn mock_add_ref(this: *mut c_void) -> u32 {
++        let obj = unsafe { &*this.cast::<MockD3D12List>() };
++        obj.refs.fetch_add(1, Ordering::Relaxed) + 1
++    }
++
++    unsafe extern "system" fn mock_release(this: *mut c_void) -> u32 {
++        let obj = unsafe { &*this.cast::<MockD3D12List>() };
++        let prev = obj.refs.fetch_sub(1, Ordering::AcqRel);
++        if prev == 1 {
++            drop(unsafe { Box::from_raw(this.cast::<MockD3D12List>()) });
++        }
++        prev - 1
++    }
++
++    unsafe extern "system" fn mock_close(this: *mut c_void) -> windows::core::HRESULT {
++        let obj = unsafe { &*this.cast::<MockD3D12List>() };
++        obj.ops
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .push(MockListPixOp::Close);
++        windows::core::HRESULT(0)
++    }
++
++    unsafe extern "system" fn mock_om_set_render_targets(
++        _this: *mut c_void,
++        _num: u32,
++        _rtvs: *const D3D12_CPU_DESCRIPTOR_HANDLE,
++        _single_handle: i32,
++        _dsv: *const D3D12_CPU_DESCRIPTOR_HANDLE,
++    ) {
++    }
++
++    unsafe extern "system" fn mock_set_marker(
++        this: *mut c_void,
++        metadata: u32,
++        data: *const c_void,
++        size: u32,
++    ) {
++        let obj = unsafe { &*this.cast::<MockD3D12List>() };
++        match decode_wide_arg(metadata, data, size) {
++            Ok(text) => obj
++                .ops
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .push(MockListPixOp::SetMarker(text)),
++            Err(err) => obj
++                .failures
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .push(format!("SetMarker: {err}")),
++        }
++    }
++
++    unsafe extern "system" fn mock_begin_event(
++        this: *mut c_void,
++        metadata: u32,
++        data: *const c_void,
++        size: u32,
++    ) {
++        let obj = unsafe { &*this.cast::<MockD3D12List>() };
++        match decode_wide_arg(metadata, data, size) {
++            Ok(text) => obj
++                .ops
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .push(MockListPixOp::BeginEvent(text)),
++            Err(err) => obj
++                .failures
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .push(format!("BeginEvent: {err}")),
++        }
++    }
++
++    unsafe extern "system" fn mock_end_event(this: *mut c_void) {
++        let obj = unsafe { &*this.cast::<MockD3D12List>() };
++        obj.ops
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .push(MockListPixOp::EndEvent);
++    }
++
++    unsafe extern "system" fn mock_unexpected(this: *mut c_void) -> usize {
++        UNEXPECTED_MOCK_CALLS.fetch_add(1, Ordering::Relaxed);
++        if !this.is_null() {
++            let obj = unsafe { &*this.cast::<MockD3D12List>() };
++            obj.failures
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .push("unexpected D3D12 command list vtable call in unit test".to_owned());
++        }
++        0
++    }
++
++    const fn build_mock_vtbl() -> [*const (); VTBL_SLOTS] {
++        let mut t = [mock_unexpected as *const (); VTBL_SLOTS];
++        t[SLOT_ADD_REF] = mock_add_ref as *const ();
++        t[SLOT_RELEASE] = mock_release as *const ();
++        t[SLOT_CLOSE] = mock_close as *const ();
++        t[SLOT_OM_SET_RENDER_TARGETS] = mock_om_set_render_targets as *const ();
++        t[SLOT_SET_MARKER] = mock_set_marker as *const ();
++        t[SLOT_BEGIN_EVENT] = mock_begin_event as *const ();
++        t[SLOT_END_EVENT] = mock_end_event as *const ();
++        t
++    }
++
++    #[repr(C)]
++    struct SyncVtbl([*const (); VTBL_SLOTS]);
++    unsafe impl Sync for SyncVtbl {}
++
++    static MOCK_VTBL: SyncVtbl = SyncVtbl(build_mock_vtbl());
++
++    /// Builds a standalone [`HostList`] backed by an in-memory COM vtable so
++    /// list PIX marker/depth/close unit tests never create a hardware D3D12 device.
++    pub(crate) fn mock_host_list() -> (HostList, MockListLog) {
++        let ops = Arc::new(Mutex::new(Vec::new()));
++        let failures = Arc::new(Mutex::new(Vec::new()));
++        let raw = Box::into_raw(Box::new(MockD3D12List {
++            vtbl: &raw const MOCK_VTBL.0,
++            refs: AtomicU32::new(2),
++            ops: Arc::clone(&ops),
++            failures: Arc::clone(&failures),
++        }));
++        let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) };
++        let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
++        let host_list = HostList {
++            list,
++            list7,
++            deferred: Mutex::default(),
++            held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
++            scratch: Mutex::default(),
++            named: Mutex::default(),
++            entries: Mutex::default(),
++            away: Mutex::default(),
++            has_away: std::sync::atomic::AtomicBool::new(false),
++            dirty: std::sync::atomic::AtomicBool::new(false),
++            twins: Mutex::default(),
++            pass_state: std::sync::atomic::AtomicBool::new(false),
++            uses_changed: std::sync::atomic::AtomicU64::new(0),
++            texture_writes: std::sync::atomic::AtomicU64::new(0),
++            prelude: OnceLock::new(),
++            behind: OnceLock::new(),
++            leases: Mutex::new([None, None, None]),
++            pipelines: Mutex::default(),
++            budget: OnceLock::new(),
++            card_budget: OnceLock::new(),
++            indirect_args: Mutex::default(),
++            card_constants: Mutex::default(),
++            card_reads: Mutex::default(),
++            repeat: std::sync::atomic::AtomicU8::new(0),
++            hudless: std::sync::atomic::AtomicU64::new(0),
++            card_fills: Mutex::default(),
++            card_declared: Mutex::default(),
++            card_closed: Mutex::default(),
++            id: std::sync::atomic::AtomicU64::new(fresh_id()),
++            refresh_epoch: std::sync::atomic::AtomicU64::new(0),
++            _alive: Counted::new(),
++            queries: crate::query::OnList::default(),
++            zones: crate::cardzones::OnList::default(),
++            notes: Mutex::default(),
++            pix_depth: AtomicU32::new(0),
++            #[cfg(feature = "diagnostics")]
++            stamps: OnceLock::new(),
++            #[cfg(feature = "diagnostics")]
++            barrier_marks: Mutex::default(),
++        };
++        (host_list, MockListLog { ops, failures })
++    }
++
++    #[test]
++    fn host_list_pix_depth_tracks_scopes_and_balances_unclosed_begins_on_close() {
++        let (host_list, log) = mock_host_list();
++        assert_eq!(host_list.pix_depth(), 0);
++
++        // Unmatched EndEvent at depth 0 is a no-op and never underflows.
++        host_list.pix_end_event();
++        assert_eq!(host_list.pix_depth(), 0);
++        assert!(log.ops.lock().unwrap().is_empty());
++
++        host_list.pix_begin_event("Frame");
++        host_list.pix_set_marker("Checkpoint");
++        host_list.pix_begin_event("GBuffer");
++        host_list.pix_begin_event("Opaque");
++        assert_eq!(host_list.pix_depth(), 3);
++
++        // Close one inner scope explicitly, leaving 2 unclosed BeginEvents.
++        host_list.pix_end_event();
++        assert_eq!(host_list.pix_depth(), 2);
++
++        // Closing the HostList emits 2 matching EndEvents right before Close
++        // and resets pix_depth to 0.
++        host_list.close();
++        assert_eq!(host_list.pix_depth(), 0);
++        log.assert_no_failures();
++        assert_eq!(
++            *log.ops.lock().unwrap(),
++            vec![
++                MockListPixOp::BeginEvent("Frame".to_owned()),
++                MockListPixOp::SetMarker("Checkpoint".to_owned()),
++                MockListPixOp::BeginEvent("GBuffer".to_owned()),
++                MockListPixOp::BeginEvent("Opaque".to_owned()),
++                MockListPixOp::EndEvent,
++                MockListPixOp::EndEvent,
++                MockListPixOp::EndEvent,
++                MockListPixOp::Close,
++            ]
++        );
++    }
++}
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 3f81350..fe13f86 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -131,6 +131,24 @@ struct List {
+     /// The title's waits for earlier work (pipeline sync 0x420) recorded
+     /// since its last reset ([`sync_wait`]).
+     syncs: std::sync::atomic::AtomicU32,
++    /// Open PIX `BeginEvent` names and overflow count currently active on this
++    /// title list, kept when `pix::forward_enabled()` so host list splits
++    /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
++    /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
++    open_events: std::sync::Mutex<OpenEvents>,
++}
++
++#[derive(Default)]
++struct OpenEvents {
++    names: Vec<String>,
++    overflow: u32,
++}
++
++impl OpenEvents {
++    fn clear(&mut self) {
++        self.names.clear();
++        self.overflow = 0;
++    }
+ }
+ 
+ impl Drop for List {
+@@ -441,6 +459,15 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+ /// list too ([`end_at_write`]), so that a waiter goes behind what was
+ /// recorded before the write and nothing after it.
+ fn cut(this: This, wait: ValueWait) {
++    cut_with(this, wait, crate::pix::forward_enabled(), fresh_list);
++}
++
++fn cut_with(
++    this: This,
++    wait: ValueWait,
++    forward_pix: bool,
++    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
++) {
+     waited_at(&wait);
+     if this.is_null() {
+         return;
+@@ -455,7 +482,7 @@ fn cut(this: This, wait: ValueWait) {
+         list.gate.push(wait);
+         return;
+     }
+-    let Some(fresh) = fresh_list() else {
++    let Some(fresh) = make_fresh() else {
+         // shortcut: without a new host list the wait stands before the part
+         // it was recorded in.
+         static ONCE: std::sync::Once = std::sync::Once::new();
+@@ -481,6 +508,7 @@ fn cut(this: This, wait: ValueWait) {
+             .unwrap_or_else(|e| e.into_inner())
+             .replay(host);
+         crate::query::take_over(host, open);
++        replay_open_pix_if(list, host, forward_pix);
+     }
+ }
+ 
+@@ -533,6 +561,24 @@ fn waited(address: u64, bytes: usize) -> bool {
+ /// places. Without a new host list the write stays in the host list it was
+ /// recorded in and counts when that one has run (said once, counted).
+ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
++    end_at_write_with(
++        this,
++        address,
++        what,
++        bytes,
++        crate::pix::forward_enabled(),
++        fresh_list,
++    );
++}
++
++fn end_at_write_with(
++    this: This,
++    address: u64,
++    what: Written,
++    bytes: usize,
++    forward_pix: bool,
++    make_fresh: impl FnOnce() -> Option<crate::host::HostList>,
++) {
+     use crate::queues::{WRITE_ENDED, WRITE_JOINED, WRITE_NO_LIST, write};
+     // SAFETY: the title passes one of our lists; a list is recorded by one
+     // thread at a time and is not submitted while it records.
+@@ -550,7 +596,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
+         return;
+     }
+     defer_write_on(current, address, what, bytes);
+-    let Some(fresh) = fresh_list() else {
++    let Some(fresh) = make_fresh() else {
+         static ONCE: std::sync::Once = std::sync::Once::new();
+         ONCE.call_once(|| {
+             tracing::warn!(
+@@ -584,6 +630,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
+             .unwrap_or_else(|e| e.into_inner())
+             .replay(host);
+         crate::query::take_over(host, open);
++        replay_open_pix_if(list, host, forward_pix);
+     }
+     write(WRITE_ENDED);
+ }
+@@ -871,6 +918,7 @@ fn new_list(
+         taken: std::sync::atomic::AtomicBool::new(false),
+         worked: std::sync::atomic::AtomicBool::new(false),
+         syncs: std::sync::atomic::AtomicU32::new(0),
++        open_events: std::sync::Mutex::new(OpenEvents::default()),
+     });
+     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
+ }
+@@ -927,6 +975,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
+         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
+         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
+         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
++        list.open_events
++            .get_mut()
++            .unwrap_or_else(|e| e.into_inner())
++            .clear();
+     }
+     with_state(this, |host, state| {
+         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
+@@ -2655,11 +2707,115 @@ fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, byt
+     list.defer_write(address as *mut u8, what, bytes);
+ }
+ 
++fn replay_open_pix_if(list: &List, host: &crate::host::HostList, forward: bool) {
++    if !forward {
++        return;
++    }
++    for name in &list
++        .open_events
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .names
++    {
++        host.pix_begin_event(name);
++    }
++}
++
++fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
++    apply_pix_marker_if(this, marker, crate::pix::forward_enabled());
++}
++
++fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: bool) {
++    crate::pix::log_marker("list", &marker);
++    if !forward || this.is_null() {
++        return;
++    }
++    // SAFETY: `this` is non-null and points to one of our live `List`s.
++    let list = unsafe { &*this.cast::<List>() };
++    let Some(host) = list.host.as_ref() else {
++        return;
++    };
++    match marker.kind {
++        crate::pix::EventKind::SetMarker => host.pix_set_marker(&marker.name),
++        crate::pix::EventKind::BeginEvent => {
++            let mut open = list.open_events.lock().unwrap_or_else(|e| e.into_inner());
++            if open.names.len() >= crate::pix::MAX_LIST_EVENT_DEPTH {
++                open.overflow = open.overflow.saturating_add(1);
++                return;
++            }
++            host.pix_begin_event(&marker.name);
++            open.names.push(marker.name);
++        }
++        crate::pix::EventKind::EndEvent => {
++            let mut open = list.open_events.lock().unwrap_or_else(|e| e.into_inner());
++            if open.overflow > 0 {
++                open.overflow -= 1;
++                return;
++            }
++            if open.names.pop().is_some() {
++                host.pix_end_event();
++            }
++        }
++    }
++}
++
++extern "system" fn set_marker(
++    this: This,
++    metadata: u32,
++    data: *const std::ffi::c_void,
++    size: u32,
++) {
++    // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while recording.
++    if let Some(decoded) = unsafe {
++        crate::pix::decode_marker_ptr(crate::pix::EventKind::SetMarker, metadata, data, size)
++    } {
++        apply_pix_marker(this, decoded);
++    }
++}
++
++extern "system" fn begin_event(
++    this: This,
++    metadata: u32,
++    data: *const std::ffi::c_void,
++    size: u32,
++) {
++    // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while recording.
++    if let Some(decoded) = unsafe {
++        crate::pix::decode_marker_ptr(crate::pix::EventKind::BeginEvent, metadata, data, size)
++    } {
++        apply_pix_marker(this, decoded);
++    }
++}
++
++extern "system" fn end_event(this: This) {
++    if crate::pix::enabled() {
++        apply_pix_marker(this, crate::pix::DecodedMarker::end_event());
++    }
++}
++
++extern "system" fn insert_gpu_marker(
++    this: This,
++    opcode: u8,
++    data: *const std::ffi::c_void,
++    size: u32,
++) {
++    // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while recording.
++    if let Some(decoded) = unsafe { crate::pix::decode_gpu_marker_ptr(opcode, data, size) } {
++        apply_pix_marker(this, decoded);
++    }
++}
++
++extern "system" fn insert_timing_marker(_this: This, opcode: u8) {
++    if crate::pix::enabled() {
++        crate::pix::log_timing_marker("list", opcode);
++    }
++}
++
+ /// The list methods by their slot in older titles' lists (the 2020-era
+ /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
+ /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
+ /// + 13): 140 slots.
+-const METHODS: [(usize, *const ()); 52] = [
++const METHODS: [(usize, *const ()); 55] = [
+     (0, list_query as *const ()),
+     (2, list_release as *const ()),
+     (7, object::parent_device as *const ()),      // 0x38
+@@ -2700,6 +2856,9 @@ const METHODS: [(usize, *const ()); 52] = [
+     (50, state::targets as *const ()),            // 0x190
+     (51, clear_dsv as *const ()),                 // 0x198
+     (52, clear_rtv as *const ()),                 // 0x1a0
++    (56, set_marker as *const ()),                // 0x1c0 PIX SetMarker
++    (57, begin_event as *const ()),               // 0x1c8 PIX BeginEvent
++    (58, end_event as *const ()),                 // 0x1d0 PIX EndEvent
+     (59, execute_indirect as *const ()),          // 0x1d8 indirect
+     (60, copy_memory as *const ()),               // 0x1e0
+     (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
+@@ -2728,20 +2887,24 @@ const MORE_METHODS: [(usize, *const ()); 9] = [
+     (137, reset_x as *const ()), // 0x448
+ ];
+ 
+-/// Newer titles' lists have two more methods in the console part of the
+-/// base list, after the clears (0x198/0x1a0 as before) and before
+-/// ExecuteIndirect, which moved from 0x1d8 to 0x1e8: every slot from 0x1d8
+-/// on is two later (taken here as starting exactly at 0x1d8). Inferred from
+-/// The title's call shapes: ExecuteIndirect 0x1e8, bottom-of-pipe
+-/// writes 0x238/0x240, waits 0x248/0x250, depth bounds 0x230, shading rate
+-/// 0x3f0/0x400, syncs 0x418/0x420, ResetX 0x458 (asserts on failure).
++/// Newer titles' lists (`ID3D12GraphicsCommandList` and
++/// `ID3D12XboxDmaCommandList`) insert two PIX/marker methods right after
++/// `SetMarker` (56 / 0x1c0), `BeginEvent` (57 / 0x1c8), and `EndEvent`
++/// (58 / 0x1d0), and before `ExecuteIndirect`: slot 59 (0x1d8) =
++/// `InsertGpuMarker` and slot 60 (0x1e0) = `InsertTimingMarker`. That shifts
++/// `ExecuteIndirect` from 0x1d8 (59) to 0x1e8 (61) and every slot from
++/// 0x1d8 (`>= 59`) on by `+2`, matching what is inferred from the title's
++/// call shapes: `ExecuteIndirect` 0x1e8, bottom-of-pipe writes 0x238/0x240,
++/// waits 0x248/0x250, depth bounds 0x230, shading rate 0x3f0/0x400, syncs
++/// 0x418/0x420, `ResetX` 0x458 (asserts on failure).
+ const fn newer_slot(slot: usize) -> usize {
+     if slot >= 59 { slot + 2 } else { slot }
+ }
+ 
+-/// Methods only newer titles' lists have. 0x490: the enhanced barrier
++/// Methods only newer titles' lists have. Slots 59/60 (`0x1d8`/`0x1e0`)
++/// are Xbox `InsertGpuMarker` / `InsertTimingMarker`. `0x490` (146): the enhanced barrier
+ /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
+-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`:
++/// and 40-byte buffer barriers (title+0x95e0 builds them). `0x470` (142) `(u64)`:
+ /// the quad sample mask, sixteen bits of sample enables for each pixel of a
+ /// 2 x 2 quad, in place of the pipeline's sample mask until the next
+ /// pipeline set; the title sends it from its state flush before a draw, and
+@@ -2749,7 +2912,9 @@ const fn newer_slot(slot: usize) -> usize {
+ /// Kept by the draw state
+ /// (`crate::draw::State::set_quad_mask`), which draws with a pipeline's
+ /// variant that kills the pixels it leaves out.
+-const NEWER_METHODS: [(usize, *const ()); 3] = [
++const NEWER_METHODS: [(usize, *const ()); 5] = [
++    (59, insert_gpu_marker as *const ()),
++    (60, insert_timing_marker as *const ()),
+     (142, state::quad_mask as *const ()),
+     (146, barrier_groups as *const ()),
+     (148, allocate_upload as *const ()),
+@@ -2782,3 +2947,263 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+ 
+ #[cfg(test)]
+ mod wait_tests;
++
++#[cfg(test)]
++mod pix_table_tests {
++    use super::*;
++    use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
++    use crate::pix::{DecodedMarker, EventKind, MAX_LIST_EVENT_DEPTH, MarkerColor};
++
++    fn test_list(host: crate::host::HostList) -> Box<List> {
++        Box::new(List {
++            object: Object::new(&NEWER_LIST_FUNCTIONS),
++            kind: 0,
++            put: [0; 5],
++            reserved: [0; 64],
++            graphics_root_headers: [0; 128],
++            compute_root_headers: [0; 128],
++            pipeline_shadow: [0; 8],
++            newer: [0; 256],
++            uploads: Default::default(),
++            host: Some(host),
++            state: Default::default(),
++            earlier: Vec::new(),
++            gate: Vec::new(),
++            taken: std::sync::atomic::AtomicBool::new(false),
++            worked: std::sync::atomic::AtomicBool::new(false),
++            syncs: std::sync::atomic::AtomicU32::new(0),
++            open_events: std::sync::Mutex::new(OpenEvents::default()),
++        })
++    }
++
++    fn marker(kind: EventKind, name: &str) -> DecodedMarker {
++        DecodedMarker {
++            kind,
++            name: name.to_owned(),
++            color: MarkerColor::None,
++            timestamp: 0,
++        }
++    }
++
++    #[test]
++    fn old_and_newer_list_marker_slots_match_title_layout() {
++        let older = list_table(false);
++        assert_eq!(older[56], set_marker as *const ());
++        assert_eq!(older[57], begin_event as *const ());
++        assert_eq!(older[58], end_event as *const ());
++        assert_eq!(older[59], execute_indirect as *const ());
++        assert_eq!(older[60], copy_memory as *const ());
++
++        let newer = list_table(true);
++        assert_eq!(newer[56], set_marker as *const ());
++        assert_eq!(newer[57], begin_event as *const ());
++        assert_eq!(newer[58], end_event as *const ());
++        assert_eq!(newer[59], insert_gpu_marker as *const ());
++        assert_eq!(newer[60], insert_timing_marker as *const ());
++        assert_eq!(newer[61], execute_indirect as *const ());
++        assert_eq!(newer[62], copy_memory as *const ());
++        assert_eq!(newer[142], state::quad_mask as *const ());
++        assert_eq!(newer[146], barrier_groups as *const ());
++        assert_eq!(newer[148], allocate_upload as *const ());
++    }
++
++    #[test]
++    fn replay_open_pix_restores_scopes_across_cut_and_end_at_write() {
++        let (part0, log0) = mock_host_list();
++        let mut list = test_list(part0);
++        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
++
++        apply_pix_marker_if(this, marker(EventKind::BeginEvent, "Frame"), true);
++        apply_pix_marker_if(this, marker(EventKind::BeginEvent, "Shadows"), true);
++        apply_pix_marker_if(this, marker(EventKind::SetMarker, "Cascade0"), true);
++
++        // Touch part0 so `cut` splits the recording instead of merging into `gate`.
++        let mut scratch_word: u64 = 0;
++        let scratch_addr = (&raw mut scratch_word) as u64;
++        list.host
++            .as_ref()
++            .unwrap()
++            .defer_write(scratch_addr as *mut u8, Written::Value(1), 4);
++
++        let (part1, log1) = mock_host_list();
++        let zero_wait = ValueWait {
++            address: 0,
++            comparison: 0,
++            reference: 0,
++            mask: None,
++        };
++        cut_with(this, zero_wait, true, || Some(part1));
++
++        // Part 0 closed with 2 balanced EndEvents; Part 1 immediately replayed
++        // both open BeginEvent scopes in stack order.
++        log0.assert_no_failures();
++        assert_eq!(
++            *log0.ops.lock().unwrap(),
++            vec![
++                MockListPixOp::BeginEvent("Frame".to_owned()),
++                MockListPixOp::BeginEvent("Shadows".to_owned()),
++                MockListPixOp::SetMarker("Cascade0".to_owned()),
++                MockListPixOp::EndEvent,
++                MockListPixOp::EndEvent,
++                MockListPixOp::Close,
++            ]
++        );
++        assert_eq!(list.host.as_ref().unwrap().pix_depth(), 2);
++        log1.assert_no_failures();
++        assert_eq!(
++            *log1.ops.lock().unwrap(),
++            vec![
++                MockListPixOp::BeginEvent("Frame".to_owned()),
++                MockListPixOp::BeginEvent("Shadows".to_owned()),
++            ]
++        );
++
++        // Close "Shadows" and open "Lighting" on Part 1, then split via `end_at_write`.
++        apply_pix_marker_if(this, DecodedMarker::end_event(), true);
++        apply_pix_marker_if(this, marker(EventKind::BeginEvent, "Lighting"), true);
++        let (part2, log2) = mock_host_list();
++        end_at_write_with(this, scratch_addr, Written::Value(2), 4, true, || {
++            Some(part2)
++        });
++
++        log1.assert_no_failures();
++        assert_eq!(
++            *log1.ops.lock().unwrap(),
++            vec![
++                MockListPixOp::BeginEvent("Frame".to_owned()),
++                MockListPixOp::BeginEvent("Shadows".to_owned()),
++                MockListPixOp::EndEvent,
++                MockListPixOp::BeginEvent("Lighting".to_owned()),
++                MockListPixOp::EndEvent,
++                MockListPixOp::EndEvent,
++                MockListPixOp::Close,
++            ]
++        );
++        assert_eq!(list.host.as_ref().unwrap().pix_depth(), 2);
++        log2.assert_no_failures();
++        assert_eq!(
++            *log2.ops.lock().unwrap(),
++            vec![
++                MockListPixOp::BeginEvent("Frame".to_owned()),
++                MockListPixOp::BeginEvent("Lighting".to_owned()),
++            ]
++        );
++
++        // Final close balances the 2 open scopes on Part 2.
++        assert_eq!(close(this), S_OK);
++        assert_eq!(list.host.as_ref().unwrap().pix_depth(), 0);
++        log2.assert_no_failures();
++        assert_eq!(
++            *log2.ops.lock().unwrap(),
++            vec![
++                MockListPixOp::BeginEvent("Frame".to_owned()),
++                MockListPixOp::BeginEvent("Lighting".to_owned()),
++                MockListPixOp::EndEvent,
++                MockListPixOp::EndEvent,
++                MockListPixOp::Close,
++            ]
++        );
++    }
++
++    #[test]
++    fn list_event_cap_keeps_open_events_and_host_pix_depth_in_sync() {
++        let (host, log) = mock_host_list();
++        let mut list = test_list(host);
++        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
++
++        // Stray EndEvent on an empty list must never reach the host.
++        apply_pix_marker_if(this, DecodedMarker::end_event(), true);
++        assert!(log.ops.lock().unwrap().is_empty());
++
++        for i in 0..(MAX_LIST_EVENT_DEPTH + 8) {
++            apply_pix_marker_if(this, marker(EventKind::BeginEvent, &format!("s-{i}")), true);
++        }
++
++        {
++            let open = list.open_events.lock().unwrap();
++            assert_eq!(open.names.len(), MAX_LIST_EVENT_DEPTH);
++            assert_eq!(open.overflow, 8);
++        }
++        assert_eq!(
++            list.host.as_ref().unwrap().pix_depth() as usize,
++            MAX_LIST_EVENT_DEPTH
++        );
++        assert_eq!(log.ops.lock().unwrap().len(), MAX_LIST_EVENT_DEPTH);
++
++        // First 8 EndEvents consume the overflowed BeginEvents with zero host EndEvents.
++        for _ in 0..8 {
++            apply_pix_marker_if(this, DecodedMarker::end_event(), true);
++        }
++        {
++            let open = list.open_events.lock().unwrap();
++            assert_eq!(open.names.len(), MAX_LIST_EVENT_DEPTH);
++            assert_eq!(open.overflow, 0);
++        }
++        assert_eq!(
++            list.host.as_ref().unwrap().pix_depth() as usize,
++            MAX_LIST_EVENT_DEPTH
++        );
++        assert_eq!(log.ops.lock().unwrap().len(), MAX_LIST_EVENT_DEPTH);
++
++        // One more EndEvent now closes exactly one real scope.
++        apply_pix_marker_if(this, DecodedMarker::end_event(), true);
++        assert_eq!(
++            list.open_events.lock().unwrap().names.len(),
++            MAX_LIST_EVENT_DEPTH - 1
++        );
++        assert_eq!(
++            list.host.as_ref().unwrap().pix_depth() as usize,
++            MAX_LIST_EVENT_DEPTH - 1
++        );
++        assert_eq!(
++            log.ops.lock().unwrap().last(),
++            Some(&MockListPixOp::EndEvent)
++        );
++
++        // Reopen 1 to reach cap, then overflow by 2, then close those 2 overflowed scopes.
++        for i in 0..3 {
++            apply_pix_marker_if(
++                this,
++                marker(EventKind::BeginEvent, &format!("reopen-{i}")),
++                true,
++            );
++        }
++        {
++            let open = list.open_events.lock().unwrap();
++            assert_eq!(open.names.len(), MAX_LIST_EVENT_DEPTH);
++            assert_eq!(open.overflow, 2);
++        }
++        assert_eq!(
++            list.host.as_ref().unwrap().pix_depth() as usize,
++            MAX_LIST_EVENT_DEPTH
++        );
++
++        for _ in 0..2 {
++            apply_pix_marker_if(this, DecodedMarker::end_event(), true);
++        }
++        {
++            let open = list.open_events.lock().unwrap();
++            assert_eq!(open.names.len(), MAX_LIST_EVENT_DEPTH);
++            assert_eq!(open.overflow, 0);
++        }
++        assert_eq!(
++            list.host.as_ref().unwrap().pix_depth() as usize,
++            MAX_LIST_EVENT_DEPTH
++        );
++
++        assert_eq!(close(this), S_OK);
++        assert_eq!(list.host.as_ref().unwrap().pix_depth(), 0);
++        log.assert_no_failures();
++        let recorded = log.ops.lock().unwrap();
++        let begins = recorded
++            .iter()
++            .filter(|op| matches!(op, MockListPixOp::BeginEvent(_)))
++            .count();
++        let ends = recorded
++            .iter()
++            .filter(|op| matches!(op, MockListPixOp::EndEvent))
++            .count();
++        assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
++        assert_eq!(begins, ends);
++    }
++}
+diff --git a/crates/larp-gpu/src/pix.rs b/crates/larp-gpu/src/pix.rs
+deleted file mode 100644
+index 4ad0fd8..0000000
+--- a/crates/larp-gpu/src/pix.rs
++++ /dev/null
+@@ -1,64 +0,0 @@
+-//! PIX on Windows (`LARP_PIX=1`): Microsoft's capture libraries loaded
+-//! before the host device is made.
+-//!
+-//! PIX takes a GPU capture (a frame's D3D12 calls, each timed when it is
+-//! replayed) or a timing capture of a program it launched, or of one that
+-//! loaded `WinPixGpuCapturer.dll` and `WinPixTimingCapturer.dll` itself
+-//! before its first D3D12 call: PIX then attaches to the running process.
+-//! They are loaded from the newest version folder of PIX's installation
+-//! (`%ProgramFiles%\Microsoft PIX\<version>`), as Microsoft's
+-//! `PIXLoadLatestWinPixGpuCapturerLibrary` does. Nothing is loaded without
+-//! the switch: the capturer hooks the device's calls.
+-
+-use std::os::windows::ffi::OsStrExt;
+-use std::path::PathBuf;
+-use std::sync::atomic::{AtomicBool, Ordering};
+-
+-/// Whether the GPU capture library is in this process. The host then takes
+-/// only compiled pipelines that were made with it there, and without it
+-/// only those made without (`crate::pipeline`, the blobs' folder).
+-static CAPTURING: AtomicBool = AtomicBool::new(false);
+-
+-/// Whether PIX's GPU capture library was loaded ([`load`]).
+-pub(crate) fn capturing() -> bool {
+-    CAPTURING.load(Ordering::Relaxed)
+-}
+-
+-use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+-
+-/// The newest version folder of PIX's installation.
+-fn installed() -> Option<PathBuf> {
+-    let root = PathBuf::from(std::env::var_os("ProgramFiles")?).join("Microsoft PIX");
+-    std::fs::read_dir(root)
+-        .ok()?
+-        .filter_map(|e| e.ok())
+-        .map(|e| e.path())
+-        .filter(|p| p.join("WinPixGpuCapturer.dll").is_file())
+-        .max()
+-}
+-
+-/// Loads the capture libraries if the switch is on; says which, or why not.
+-pub(crate) fn load() {
+-    if !larp_core::switch::on("LARP_PIX") {
+-        return;
+-    }
+-    let Some(folder) = installed() else {
+-        tracing::warn!("PIX (LARP_PIX): no WinPixGpuCapturer.dll under %ProgramFiles%\\Microsoft PIX; not loaded");
+-        return;
+-    };
+-    for name in ["WinPixGpuCapturer.dll", "WinPixTimingCapturer.dll"] {
+-        let path = folder.join(name);
+-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+-        // SAFETY: a null-terminated path.
+-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+-        if module.is_null() {
+-            let error = std::io::Error::last_os_error();
+-            tracing::warn!(path = %path.display(), %error, "PIX (LARP_PIX): a capture library did not load");
+-        } else {
+-            if name == "WinPixGpuCapturer.dll" {
+-                CAPTURING.store(true, Ordering::Relaxed);
+-            }
+-            tracing::debug!(path = %path.display(), "PIX (LARP_PIX): capture library loaded; PIX can attach to the process");
+-        }
+-    }
+-}
+diff --git a/crates/larp-gpu/src/pix/events.rs b/crates/larp-gpu/src/pix/events.rs
+new file mode 100644
+index 0000000..387e6bd
+--- /dev/null
++++ b/crates/larp-gpu/src/pix/events.rs
+@@ -0,0 +1,377 @@
++/// Hard cap on tracked per-host-queue PIX `BeginEvent` depth so unbalanced
++/// title markers cannot grow the tracking stack without bound.
++pub(crate) const MAX_QUEUE_EVENT_DEPTH: usize = 1024;
++
++/// Hard cap on distinct queue owners tracked simultaneously in a host queue's
++/// rejected-`BeginEvent` overflow table.
++pub(crate) const MAX_QUEUE_OVERFLOW_OWNERS: usize = MAX_QUEUE_EVENT_DEPTH;
++
++/// Outcome of [`QueueEventStack::begin`].
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum BeginOutcome {
++    /// Emitted onto the host queue and pushed onto the tracked scope stack.
++    Pushed,
++    /// Not emitted onto the host queue because [`MAX_QUEUE_EVENT_DEPTH`] was
++    /// reached (or `owner` already has an open overflow scope); counted in
++    /// per-owner overflow so the matching `EndEvent` is absorbed cleanly.
++    Overflowed,
++    /// Neither emitted nor counted because [`MAX_QUEUE_OVERFLOW_OWNERS`]
++    /// distinct owners are already overflowing on this host queue.
++    Dropped,
++}
++
++impl BeginOutcome {
++    /// Whether [`QueueEventStack`] now holds tracked scope or overflow state
++    /// for this owner that `EndEvent` / `drop_owner` must inspect.
++    #[inline]
++    pub(crate) fn is_tracked(self) -> bool {
++        !matches!(self, Self::Dropped)
++    }
++}
++
++/// Per-host-queue stack of open PIX `BeginEvent` scopes tagged with their
++/// originating title queue owner ID.
++///
++/// Multiple title queues of the same kind share one host `ID3D12CommandQueue`,
++/// so closing an outer owner's scope or dropping a queue unwinds inner scopes
++/// on the host queue and re-opens the remaining owners in order.
++#[derive(Default)]
++pub(crate) struct QueueEventStack {
++    entries: Vec<(u64, String)>,
++    /// Per-owner count of `BeginEvent` calls rejected once
++    /// [`MAX_QUEUE_EVENT_DEPTH`] was reached (or nested inside an already
++    /// overflowed scope for that owner). Consumed before [`Self::entries`] on
++    /// `EndEvent` and cleared on [`Self::drop_owner`].
++    overflow: Vec<(u64, u32)>,
++}
++
++impl QueueEventStack {
++    /// Opens a scope on behalf of `owner` when depth is below
++    /// [`MAX_QUEUE_EVENT_DEPTH`] and `owner` has no open overflow scopes;
++    /// otherwise records a bounded per-owner overflow count without emitting to
++    /// the host queue.
++    pub(crate) fn begin(
++        &mut self,
++        owner: u64,
++        name: &str,
++        mut emit_begin: impl FnMut(&str),
++    ) -> BeginOutcome {
++        if let Some((_, count)) = self.overflow.iter_mut().find(|(id, _)| *id == owner) {
++            *count = count.saturating_add(1);
++            return BeginOutcome::Overflowed;
++        }
++        if self.entries.len() >= MAX_QUEUE_EVENT_DEPTH {
++            if self.overflow.len() < MAX_QUEUE_OVERFLOW_OWNERS {
++                self.overflow.push((owner, 1));
++                return BeginOutcome::Overflowed;
++            }
++            return BeginOutcome::Dropped;
++        }
++        emit_begin(name);
++        self.entries.push((owner, name.to_owned()));
++        BeginOutcome::Pushed
++    }
++
++    /// Closes the most recent open scope owned by `owner` — consuming a
++    /// pending overflow count for `owner` first without emitting a host
++    /// `EndEvent`, or otherwise unwinding and re-opening any interleaved scopes
++    /// from other queues above `owner`'s newest tracked scope.
++    pub(crate) fn end(
++        &mut self,
++        owner: u64,
++        mut emit_begin: impl FnMut(&str),
++        mut emit_end: impl FnMut(),
++    ) -> bool {
++        if let Some(pos) = self.overflow.iter().position(|(id, _)| *id == owner) {
++            if self.overflow[pos].1 > 1 {
++                self.overflow[pos].1 -= 1;
++            } else {
++                self.overflow.swap_remove(pos);
++            }
++            return true;
++        }
++        let Some(pos) = self.entries.iter().rposition(|(id, _)| *id == owner) else {
++            return false;
++        };
++        if pos + 1 == self.entries.len() {
++            emit_end();
++            self.entries.pop();
++            return true;
++        }
++        let tail_len = self.entries.len() - pos - 1;
++        for _ in 0..=tail_len {
++            emit_end();
++        }
++        let reopened: Vec<(u64, String)> = self.entries.drain(pos + 1..).collect();
++        self.entries.pop();
++        for (id, name) in reopened {
++            emit_begin(&name);
++            self.entries.push((id, name));
++        }
++        true
++    }
++
++    /// Clears any overflow count and closes every open tracked scope owned by
++    /// `owner` (e.g. on queue drop), leaving other queues' scopes intact on the
++    /// host queue.
++    pub(crate) fn drop_owner(
++        &mut self,
++        owner: u64,
++        mut emit_begin: impl FnMut(&str),
++        mut emit_end: impl FnMut(),
++    ) -> usize {
++        if let Some(pos) = self.overflow.iter().position(|(id, _)| *id == owner) {
++            self.overflow.swap_remove(pos);
++        }
++        let Some(first) = self.entries.iter().position(|(id, _)| *id == owner) else {
++            return 0;
++        };
++        let unwind_len = self.entries.len() - first;
++        for _ in 0..unwind_len {
++            emit_end();
++        }
++        if self.entries[first..].iter().all(|(id, _)| *id == owner) {
++            self.entries.truncate(first);
++            return unwind_len;
++        }
++        let mut closed = 0usize;
++        let drained: Vec<(u64, String)> = self.entries.drain(first..).collect();
++        for (id, name) in drained {
++            if id == owner {
++                closed += 1;
++            } else {
++                emit_begin(&name);
++                self.entries.push((id, name));
++            }
++        }
++        closed
++    }
++
++    #[cfg(test)]
++    pub(crate) fn depth(&self) -> usize {
++        self.entries.len()
++    }
++
++    #[cfg(test)]
++    pub(crate) fn top(&self) -> Option<(u64, &str)> {
++        self.entries.last().map(|(id, name)| (*id, name.as_str()))
++    }
++
++    #[cfg(test)]
++    pub(crate) fn overflow_count(&self, owner: u64) -> u32 {
++        self.overflow
++            .iter()
++            .find(|(id, _)| *id == owner)
++            .map_or(0, |(_, count)| *count)
++    }
++
++    #[cfg(test)]
++    pub(crate) fn overflow_owners(&self) -> usize {
++        self.overflow.len()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn host_queue_stack_handles_interleaved_begin_end_and_drop_across_title_queues() {
++        let mut stack = QueueEventStack::default();
++        let ops: std::cell::RefCell<Vec<(char, String)>> = std::cell::RefCell::new(Vec::new());
++        let begin_fn = |n: &str| ops.borrow_mut().push(('B', n.to_owned()));
++        let end_fn = || ops.borrow_mut().push(('E', String::new()));
++
++        assert_eq!(stack.begin(1, "A", begin_fn), BeginOutcome::Pushed);
++        assert_eq!(stack.begin(2, "B", begin_fn), BeginOutcome::Pushed);
++        assert!(stack.end(1, begin_fn, end_fn));
++
++        assert_eq!(
++            *ops.borrow(),
++            vec![
++                ('B', "A".to_owned()),
++                ('B', "B".to_owned()),
++                ('E', String::new()),
++                ('E', String::new()),
++                ('B', "B".to_owned()),
++            ]
++        );
++        assert_eq!(stack.depth(), 1);
++
++        ops.borrow_mut().clear();
++        assert_eq!(stack.begin(2, "C", begin_fn), BeginOutcome::Pushed);
++        assert_eq!(stack.begin(1, "D", begin_fn), BeginOutcome::Pushed);
++        let closed = stack.drop_owner(2, begin_fn, end_fn);
++        assert_eq!(closed, 2);
++        assert_eq!(
++            *ops.borrow(),
++            vec![
++                ('B', "C".to_owned()),
++                ('B', "D".to_owned()),
++                ('E', String::new()),
++                ('E', String::new()),
++                ('E', String::new()),
++                ('B', "D".to_owned()),
++            ]
++        );
++        assert_eq!(stack.depth(), 1);
++
++        ops.borrow_mut().clear();
++        assert!(!stack.end(99, begin_fn, end_fn));
++        assert!(ops.borrow().is_empty());
++
++        assert_eq!(stack.drop_owner(1, begin_fn, end_fn), 1);
++        assert_eq!(stack.depth(), 0);
++        assert_eq!(*ops.borrow(), vec![('E', String::new())]);
++    }
++
++    #[test]
++    fn host_queue_stack_absorbs_single_owner_overflow_without_popping_tracked_scopes() {
++        let mut stack = QueueEventStack::default();
++        let host_begins = std::cell::Cell::new(0usize);
++        let host_ends = std::cell::Cell::new(0usize);
++        let begin_fn = |_: &str| host_begins.set(host_begins.get() + 1);
++        let end_fn = || host_ends.set(host_ends.get() + 1);
++
++        for i in 0..MAX_QUEUE_EVENT_DEPTH {
++            let name = format!("scope-{i}");
++            assert_eq!(stack.begin(1, &name, begin_fn), BeginOutcome::Pushed);
++        }
++        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(stack.top(), Some((1, "scope-1023")));
++        assert_eq!(stack.overflow_count(1), 0);
++        assert_eq!(host_begins.get(), MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(host_ends.get(), 0);
++
++        // 1025th and 1026th begins are rejected at the cap without emitting to host.
++        assert_eq!(
++            stack.begin(1, "overflow-1024", begin_fn),
++            BeginOutcome::Overflowed
++        );
++        assert_eq!(
++            stack.begin(1, "overflow-1025", begin_fn),
++            BeginOutcome::Overflowed
++        );
++        assert_eq!(host_begins.get(), MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(host_ends.get(), 0);
++        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(stack.top(), Some((1, "scope-1023")));
++        assert_eq!(stack.overflow_count(1), 2);
++        assert_eq!(stack.overflow_owners(), 1);
++
++        // Matching EndEvents consume the overflow counts and leave all 1024 scopes intact.
++        assert!(stack.end(1, begin_fn, end_fn));
++        assert_eq!(host_begins.get(), MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(host_ends.get(), 0);
++        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(stack.top(), Some((1, "scope-1023")));
++        assert_eq!(stack.overflow_count(1), 1);
++        assert_eq!(stack.overflow_owners(), 1);
++
++        assert!(stack.end(1, begin_fn, end_fn));
++        assert_eq!(host_begins.get(), MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(host_ends.get(), 0);
++        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(stack.top(), Some((1, "scope-1023")));
++        assert_eq!(stack.overflow_count(1), 0);
++        assert_eq!(stack.overflow_owners(), 0);
++
++        // The next EndEvent closes the 1024th tracked scope.
++        assert!(stack.end(1, begin_fn, end_fn));
++        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH - 1);
++        assert_eq!(stack.top(), Some((1, "scope-1022")));
++        assert_eq!(host_ends.get(), 1);
++
++        // Drain the remaining 1023 tracked scopes cleanly.
++        for _ in 0..(MAX_QUEUE_EVENT_DEPTH - 1) {
++            assert!(stack.end(1, begin_fn, end_fn));
++        }
++        assert_eq!(stack.depth(), 0);
++        assert_eq!(stack.top(), None);
++        assert_eq!(host_begins.get(), MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(host_ends.get(), MAX_QUEUE_EVENT_DEPTH);
++        assert!(!stack.end(1, begin_fn, end_fn));
++        assert_eq!(host_ends.get(), MAX_QUEUE_EVENT_DEPTH);
++    }
++
++    #[test]
++    fn host_queue_stack_bounds_distinct_overflow_owners_and_nested_overflow_lifetimes() {
++        let mut stack = QueueEventStack::default();
++        let host_begins = std::cell::Cell::new(0usize);
++        let host_ends = std::cell::Cell::new(0usize);
++        let begin_fn = |_: &str| host_begins.set(host_begins.get() + 1);
++        let end_fn = || host_ends.set(host_ends.get() + 1);
++
++        for i in 0..(MAX_QUEUE_EVENT_DEPTH - 1) {
++            assert_eq!(
++                stack.begin(1, &format!("a-{i}"), begin_fn),
++                BeginOutcome::Pushed
++            );
++        }
++        assert_eq!(stack.begin(2, "b-outer", begin_fn), BeginOutcome::Pushed);
++        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH);
++
++        // Owner 2 overflows while at cap; Owner 1 then frees a slot on the stack,
++        // and Owner 2 opens a child scope while still inside its unclosed overflow.
++        assert_eq!(
++            stack.begin(2, "b-overflow-parent", begin_fn),
++            BeginOutcome::Overflowed
++        );
++        assert!(stack.end(1, begin_fn, end_fn));
++        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH - 1);
++        assert_eq!(
++            stack.begin(2, "b-overflow-child", begin_fn),
++            BeginOutcome::Overflowed
++        );
++        assert_eq!(stack.overflow_count(2), 2);
++        assert_eq!(stack.top(), Some((2, "b-outer")));
++
++        assert!(stack.end(2, begin_fn, end_fn));
++        assert!(stack.end(2, begin_fn, end_fn));
++        assert_eq!(stack.overflow_count(2), 0);
++        assert_eq!(stack.top(), Some((2, "b-outer")));
++
++        // Re-fill to cap so we can verify the distinct overflow-owner bound.
++        assert_eq!(stack.begin(1, "a-refill", begin_fn), BeginOutcome::Pushed);
++        assert_eq!(stack.depth(), MAX_QUEUE_EVENT_DEPTH);
++
++        for owner in 10_000..(10_000 + MAX_QUEUE_OVERFLOW_OWNERS as u64) {
++            assert_eq!(
++                stack.begin(owner, "over", begin_fn),
++                BeginOutcome::Overflowed
++            );
++        }
++        assert_eq!(stack.overflow_owners(), MAX_QUEUE_OVERFLOW_OWNERS);
++
++        // One past MAX_QUEUE_OVERFLOW_OWNERS refuses cleanly without growing.
++        let extra_owner = 99_999;
++        let outcome = stack.begin(extra_owner, "over-cap", begin_fn);
++        assert_eq!(outcome, BeginOutcome::Dropped);
++        assert!(!outcome.is_tracked());
++        assert_eq!(stack.overflow_owners(), MAX_QUEUE_OVERFLOW_OWNERS);
++        assert!(!stack.end(extra_owner, begin_fn, end_fn));
++
++        // Dropping one overflowing owner reclaims its slot.
++        assert_eq!(stack.drop_owner(10_000, begin_fn, end_fn), 0);
++        assert_eq!(stack.overflow_owners(), MAX_QUEUE_OVERFLOW_OWNERS - 1);
++        assert_eq!(
++            stack.begin(extra_owner, "reclaimed", begin_fn),
++            BeginOutcome::Overflowed
++        );
++        assert_eq!(stack.overflow_owners(), MAX_QUEUE_OVERFLOW_OWNERS);
++
++        // Drain everything and check host begin/end balance.
++        assert_eq!(stack.drop_owner(extra_owner, begin_fn, end_fn), 0);
++        for owner in 10_001..(10_000 + MAX_QUEUE_OVERFLOW_OWNERS as u64) {
++            assert_eq!(stack.drop_owner(owner, begin_fn, end_fn), 0);
++        }
++        assert_eq!(stack.overflow_owners(), 0);
++        assert_eq!(stack.drop_owner(2, begin_fn, end_fn), 1);
++        assert_eq!(
++            stack.drop_owner(1, begin_fn, end_fn),
++            MAX_QUEUE_EVENT_DEPTH - 1
++        );
++        assert_eq!(stack.depth(), 0);
++        assert_eq!(host_begins.get(), host_ends.get());
++    }
++}
+diff --git a/crates/larp-gpu/src/pix/format.rs b/crates/larp-gpu/src/pix/format.rs
+new file mode 100644
+index 0000000..62cf388
+--- /dev/null
++++ b/crates/larp-gpu/src/pix/format.rs
+@@ -0,0 +1,893 @@
++use std::fmt::Write as _;
++
++use super::wire::{
++    MAX_OUTPUT_CHARS, STRING_ALIGNMENT_MASK, STRING_ALIGNMENT_SHIFT, STRING_CHUNK_SIZE_MASK,
++    STRING_CHUNK_SIZE_SHIFT, STRING_IS_ANSI_BIT, STRING_IS_SHORTCUT_BIT, read_blob_string,
++    read_le_u64,
++};
++
++const MAX_SPECIFIERS: usize = 64;
++const MAX_WIDTH_PREC: usize = 256;
++const MAX_POSITIONAL_ARGS: usize = 64;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum LengthMod {
++    None,
++    Hh,
++    H,
++    L,
++    Ll,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum ArgCountVal {
++    Inline(usize),
++    Arg(Option<usize>), // None = sequential, Some(pos) = 1-based positional
++}
++
++#[derive(Clone, Debug)]
++struct FmtSpec {
++    pos: Option<usize>, // 1-based positional index if `%N$`
++    left_align: bool,
++    plus: bool,
++    space: bool,
++    alt: bool,
++    zero_pad: bool,
++    width: Option<ArgCountVal>,
++    precision: Option<ArgCountVal>,
++    length: LengthMod,
++    spec: char,
++}
++
++enum FmtItem<'a> {
++    Literal(&'a str),
++    Percent,
++    Spec(FmtSpec),
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum ArgKind {
++    Scalar,
++    Str,
++}
++
++#[derive(Clone, Debug)]
++enum ArgVal {
++    Scalar(u64),
++    Str(Option<String>), // None => (null)
++}
++
++/// Output accumulator maintaining a running character count so enforcing
++/// [`MAX_OUTPUT_CHARS`] stays linear across multi-specifier format strings.
++struct BoundedOut {
++    buf: String,
++    chars: usize,
++}
++
++impl BoundedOut {
++    fn new() -> Self {
++        Self {
++            buf: String::new(),
++            chars: 0,
++        }
++    }
++
++    fn is_full(&self) -> bool {
++        self.chars >= MAX_OUTPUT_CHARS
++    }
++
++    fn into_string(self) -> String {
++        self.buf
++    }
++
++    fn push_bounded(&mut self, text: &str) {
++        for ch in text.chars() {
++            if self.chars >= MAX_OUTPUT_CHARS {
++                break;
++            }
++            if ch != '\0' {
++                self.buf.push(ch);
++                self.chars += 1;
++            }
++        }
++    }
++
++    fn push_repeat(&mut self, ch: char, count: usize) {
++        let remaining = MAX_OUTPUT_CHARS.saturating_sub(self.chars);
++        let n = count.min(remaining);
++        for _ in 0..n {
++            self.buf.push(ch);
++        }
++        self.chars += n;
++    }
++
++    fn push_padded(
++        &mut self,
++        prefix: &str,
++        body: &str,
++        width: usize,
++        left_align: bool,
++        zero_pad: bool,
++    ) {
++        let total_chars = prefix.chars().count() + body.chars().count();
++        let pad = width.saturating_sub(total_chars).min(MAX_WIDTH_PREC);
++        if left_align {
++            self.push_bounded(prefix);
++            self.push_bounded(body);
++            self.push_repeat(' ', pad);
++        } else if zero_pad {
++            self.push_bounded(prefix);
++            self.push_repeat('0', pad);
++            self.push_bounded(body);
++        } else {
++            self.push_repeat(' ', pad);
++            self.push_bounded(prefix);
++            self.push_bounded(body);
++        }
++    }
++}
++
++fn parse_uint(bytes: &[u8], i: &mut usize) -> Option<usize> {
++    let start = *i;
++    let mut val: usize = 0;
++    while *i < bytes.len() && bytes[*i].is_ascii_digit() {
++        val = val
++            .saturating_mul(10)
++            .saturating_add(usize::from(bytes[*i] - b'0'));
++        *i += 1;
++    }
++    (*i > start).then_some(val)
++}
++
++fn parse_format_items(fmt: &str) -> (Vec<FmtItem<'_>>, bool) {
++    let bytes = fmt.as_bytes();
++    let mut items = Vec::new();
++    let mut any_positional = false;
++    let mut i = 0usize;
++    let mut lit_start = 0usize;
++    let mut spec_count = 0usize;
++
++    while i < bytes.len() {
++        if bytes[i] != b'%' {
++            i += 1;
++            continue;
++        }
++        if i > lit_start {
++            items.push(FmtItem::Literal(&fmt[lit_start..i]));
++        }
++        let pct_at = i;
++        i += 1;
++        if i >= bytes.len() {
++            items.push(FmtItem::Percent);
++            lit_start = i;
++            break;
++        }
++        if bytes[i] == b'%' {
++            items.push(FmtItem::Percent);
++            i += 1;
++            lit_start = i;
++            continue;
++        }
++        if spec_count >= MAX_SPECIFIERS {
++            items.push(FmtItem::Literal(&fmt[pct_at..]));
++            lit_start = bytes.len();
++            break;
++        }
++
++        // Optional `<pos>$`.
++        let mut pos = None;
++        let saved = i;
++        if let Some(n) = parse_uint(bytes, &mut i)
++            && i < bytes.len()
++            && bytes[i] == b'$'
++        {
++            if n > 0 {
++                pos = Some(n);
++                any_positional = true;
++            }
++            i += 1;
++        } else {
++            i = saved;
++        }
++
++        // Flags: `-`, `+`, ` `, `#`, `0`.
++        let (mut left_align, mut plus, mut space, mut alt, mut zero_pad) =
++            (false, false, false, false, false);
++        while i < bytes.len() {
++            match bytes[i] {
++                b'-' => left_align = true,
++                b'+' => plus = true,
++                b' ' => space = true,
++                b'#' => alt = true,
++                b'0' => zero_pad = true,
++                _ => break,
++            }
++            i += 1;
++        }
++
++        // Width: `*`, `*<pos>$`, or digits.
++        let width = if i < bytes.len() && bytes[i] == b'*' {
++            i += 1;
++            let saved_w = i;
++            if let Some(n) = parse_uint(bytes, &mut i)
++                && i < bytes.len()
++                && bytes[i] == b'$'
++            {
++                i += 1;
++                any_positional = true;
++                Some(ArgCountVal::Arg(Some(n)))
++            } else {
++                i = saved_w;
++                Some(ArgCountVal::Arg(None))
++            }
++        } else {
++            parse_uint(bytes, &mut i).map(|w| ArgCountVal::Inline(w.min(MAX_WIDTH_PREC)))
++        };
++
++        // Precision: `.` followed by `*`, `*<pos>$`, or optional digits.
++        let precision = if i < bytes.len() && bytes[i] == b'.' {
++            i += 1;
++            if i < bytes.len() && bytes[i] == b'*' {
++                i += 1;
++                let saved_p = i;
++                if let Some(n) = parse_uint(bytes, &mut i)
++                    && i < bytes.len()
++                    && bytes[i] == b'$'
++                {
++                    i += 1;
++                    any_positional = true;
++                    Some(ArgCountVal::Arg(Some(n)))
++                } else {
++                    i = saved_p;
++                    Some(ArgCountVal::Arg(None))
++                }
++            } else {
++                let p = parse_uint(bytes, &mut i).unwrap_or(0);
++                Some(ArgCountVal::Inline(p.min(MAX_WIDTH_PREC)))
++            }
++        } else {
++            None
++        };
++
++        // Length modifier.
++        let length = if bytes.get(i..i + 2) == Some(b"hh") {
++            i += 2;
++            LengthMod::Hh
++        } else if bytes.get(i..i + 2) == Some(b"ll") {
++            i += 2;
++            LengthMod::Ll
++        } else if bytes.get(i..i + 3) == Some(b"I64") {
++            i += 3;
++            LengthMod::Ll
++        } else if bytes.get(i..i + 3) == Some(b"I32") {
++            i += 3;
++            LengthMod::None
++        } else if i < bytes.len() {
++            match bytes[i] {
++                b'h' => {
++                    i += 1;
++                    LengthMod::H
++                }
++                b'l' | b'w' => {
++                    i += 1;
++                    LengthMod::L
++                }
++                b'I' | b'z' | b't' | b'j' | b'q' => {
++                    i += 1;
++                    LengthMod::Ll
++                }
++                b'L' => {
++                    i += 1;
++                    LengthMod::None
++                }
++                _ => LengthMod::None,
++            }
++        } else {
++            LengthMod::None
++        };
++
++        // Conversion specifier.
++        let Some(&spec_byte) = bytes.get(i) else {
++            items.push(FmtItem::Literal(&fmt[pct_at..]));
++            lit_start = bytes.len();
++            break;
++        };
++        let spec = spec_byte as char;
++        if matches!(
++            spec,
++            's' | 'S'
++                | 'd'
++                | 'i'
++                | 'u'
++                | 'o'
++                | 'x'
++                | 'X'
++                | 'p'
++                | 'f'
++                | 'F'
++                | 'e'
++                | 'E'
++                | 'g'
++                | 'G'
++                | 'c'
++                | 'C'
++                | 'n'
++        ) {
++            i += 1;
++            spec_count += 1;
++            items.push(FmtItem::Spec(FmtSpec {
++                pos,
++                left_align,
++                plus,
++                space,
++                alt,
++                zero_pad,
++                width,
++                precision,
++                length,
++                spec,
++            }));
++            lit_start = i;
++        } else {
++            // Unknown specifier: emit literally without consuming arguments.
++            let end = fmt[i..]
++                .chars()
++                .next()
++                .map_or(bytes.len(), |ch| i + ch.len_utf8());
++            items.push(FmtItem::Literal(&fmt[pct_at..end]));
++            i = end;
++            lit_start = i;
++        }
++    }
++
++    if lit_start < bytes.len() {
++        items.push(FmtItem::Literal(&fmt[lit_start..]));
++    }
++    (items, any_positional)
++}
++
++fn read_arg(
++    kind: ArgKind,
++    data: &[u8],
++    cursor: &mut usize,
++    qword_limit: usize,
++    max_bytes: usize,
++) -> Option<ArgVal> {
++    if *cursor >= qword_limit {
++        return None;
++    }
++    let word = read_le_u64(data, *cursor)?;
++    *cursor += 1;
++    match kind {
++        ArgKind::Scalar => Some(ArgVal::Scalar(word)),
++        ArgKind::Str => {
++            if word == 0 {
++                return Some(ArgVal::Str(None));
++            }
++            let alignment = ((word >> STRING_ALIGNMENT_SHIFT) & STRING_ALIGNMENT_MASK) as usize;
++            let chunk_size = ((word >> STRING_CHUNK_SIZE_SHIFT) & STRING_CHUNK_SIZE_MASK) as usize;
++            let is_ansi = (word & STRING_IS_ANSI_BIT) != 0;
++            let is_shortcut = (word & STRING_IS_SHORTCUT_BIT) != 0;
++            if is_shortcut {
++                return Some(ArgVal::Str(Some("<shortcut>".to_owned())));
++            }
++            if chunk_size == 0 {
++                // Not a valid PIXEncodeStringInfo header (corrupt or scalar passed to %s).
++                return Some(ArgVal::Str(Some(format!("<0x{word:x}>"))));
++            }
++            let s = read_blob_string(
++                data,
++                cursor,
++                qword_limit,
++                max_bytes,
++                is_ansi,
++                alignment,
++                chunk_size,
++            );
++            Some(ArgVal::Str(Some(s)))
++        }
++    }
++}
++
++pub(super) fn format_pix_string(
++    fmt: &str,
++    data: &[u8],
++    mut cursor: usize,
++    qword_limit: usize,
++    max_bytes: usize,
++) -> String {
++    let (items, any_positional) = parse_format_items(fmt);
++    let mut out = BoundedOut::new();
++
++    if !any_positional {
++        for item in &items {
++            if out.is_full() {
++                break;
++            }
++            match item {
++                FmtItem::Literal(s) => out.push_bounded(s),
++                FmtItem::Percent => out.push_bounded("%"),
++                FmtItem::Spec(spec) => {
++                    let width = resolve_seq_count(spec.width, &mut || {
++                        read_arg(ArgKind::Scalar, data, &mut cursor, qword_limit, max_bytes)
++                            .and_then(|v| match v {
++                                ArgVal::Scalar(x) => Some(x),
++                                ArgVal::Str(_) => None,
++                            })
++                    });
++                    let precision = resolve_seq_count(spec.precision, &mut || {
++                        read_arg(ArgKind::Scalar, data, &mut cursor, qword_limit, max_bytes)
++                            .and_then(|v| match v {
++                                ArgVal::Scalar(x) => Some(x),
++                                ArgVal::Str(_) => None,
++                            })
++                    });
++                    let arg_kind = if matches!(spec.spec, 's' | 'S') {
++                        ArgKind::Str
++                    } else {
++                        ArgKind::Scalar
++                    };
++                    let val = read_arg(arg_kind, data, &mut cursor, qword_limit, max_bytes);
++                    render_spec(&mut out, spec, width, precision, val.as_ref());
++                }
++            }
++        }
++        return out.into_string();
++    }
++
++    // Positional mode (`%N$`): assign kinds for 1-based slots 1..=max_slot,
++    // decode the serialized arguments in wire order, then render.
++    let mut slot_kinds: Vec<ArgKind> = Vec::new();
++    let mut next_seq = 1usize;
++    let mut record_slot = |idx: Option<usize>, kind: ArgKind| -> usize {
++        let slot = match idx {
++            Some(n) => n,
++            None => {
++                let n = next_seq;
++                next_seq += 1;
++                n
++            }
++        };
++        if slot > 0 && slot <= MAX_POSITIONAL_ARGS {
++            if slot > slot_kinds.len() {
++                slot_kinds.resize(slot, ArgKind::Scalar);
++            }
++            slot_kinds[slot - 1] = kind;
++        }
++        slot
++    };
++
++    let mut resolved_indices: Vec<(Option<usize>, Option<usize>, usize)> = Vec::new();
++    for item in &items {
++        if let FmtItem::Spec(spec) = item {
++            let w_slot = match spec.width {
++                Some(ArgCountVal::Arg(pos)) => Some(record_slot(pos, ArgKind::Scalar)),
++                _ => None,
++            };
++            let p_slot = match spec.precision {
++                Some(ArgCountVal::Arg(pos)) => Some(record_slot(pos, ArgKind::Scalar)),
++                _ => None,
++            };
++            let arg_kind = if matches!(spec.spec, 's' | 'S') {
++                ArgKind::Str
++            } else {
++                ArgKind::Scalar
++            };
++            let v_slot = record_slot(spec.pos, arg_kind);
++            resolved_indices.push((w_slot, p_slot, v_slot));
++        }
++    }
++
++    let mut args = Vec::with_capacity(slot_kinds.len());
++    for kind in slot_kinds {
++        match read_arg(kind, data, &mut cursor, qword_limit, max_bytes) {
++            Some(val) => args.push(Some(val)),
++            None => args.push(None),
++        }
++    }
++
++    let get_scalar = |slot: Option<usize>| -> Option<u64> {
++        let s = slot?;
++        if s == 0 || s > args.len() {
++            return None;
++        }
++        match args[s - 1].as_ref()? {
++            ArgVal::Scalar(v) => Some(*v),
++            ArgVal::Str(_) => None,
++        }
++    };
++
++    let mut spec_idx = 0usize;
++    for item in &items {
++        if out.is_full() {
++            break;
++        }
++        match item {
++            FmtItem::Literal(s) => out.push_bounded(s),
++            FmtItem::Percent => out.push_bounded("%"),
++            FmtItem::Spec(spec) => {
++                let (w_slot, p_slot, v_slot) = resolved_indices[spec_idx];
++                spec_idx += 1;
++                let width = match spec.width {
++                    Some(ArgCountVal::Inline(w)) => Some((w, false)),
++                    Some(ArgCountVal::Arg(_)) => get_scalar(w_slot).map(dynamic_width),
++                    None => None,
++                };
++                let precision = match spec.precision {
++                    Some(ArgCountVal::Inline(p)) => Some((p, false)),
++                    Some(ArgCountVal::Arg(_)) => get_scalar(p_slot)
++                        .and_then(dynamic_precision)
++                        .map(|p| (p, false)),
++                    None => None,
++                };
++                let val = if v_slot > 0 && v_slot <= args.len() {
++                    args[v_slot - 1].as_ref()
++                } else {
++                    None
++                };
++                render_spec(&mut out, spec, width, precision, val);
++            }
++        }
++    }
++    out.into_string()
++}
++
++fn dynamic_width(raw: u64) -> (usize, bool) {
++    let signed = raw as i32;
++    if signed < 0 {
++        (
++            signed.unsigned_abs().min(MAX_WIDTH_PREC as u32) as usize,
++            true,
++        )
++    } else {
++        ((signed as usize).min(MAX_WIDTH_PREC), false)
++    }
++}
++
++fn dynamic_precision(raw: u64) -> Option<usize> {
++    let signed = raw as i32;
++    (signed >= 0).then(|| (signed as usize).min(MAX_WIDTH_PREC))
++}
++
++fn resolve_seq_count(
++    val: Option<ArgCountVal>,
++    next: &mut impl FnMut() -> Option<u64>,
++) -> Option<(usize, bool)> {
++    match val? {
++        ArgCountVal::Inline(n) => Some((n, false)),
++        ArgCountVal::Arg(_) => next().map(dynamic_width),
++    }
++}
++
++fn render_spec(
++    out: &mut BoundedOut,
++    spec: &FmtSpec,
++    width_opt: Option<(usize, bool)>,
++    prec_raw: Option<(usize, bool)>,
++    val: Option<&ArgVal>,
++) {
++    if spec.spec == 'n' {
++        return;
++    }
++    let Some(val) = val else {
++        out.push_bounded("<missing>");
++        return;
++    };
++    let (width, dyn_left) = width_opt.unwrap_or((0, false));
++    let left_align = spec.left_align || dyn_left;
++    let precision = prec_raw.and_then(|(p, neg)| (!neg).then_some(p));
++
++    match spec.spec {
++        's' | 'S' => {
++            let text = match val {
++                ArgVal::Str(Some(s)) => s.as_str(),
++                ArgVal::Str(None) => "(null)",
++                ArgVal::Scalar(v) => {
++                    let formatted = format!("<0x{v:x}>");
++                    out.push_padded("", &formatted, width, left_align, false);
++                    return;
++                }
++            };
++            let truncated: String = match precision {
++                Some(p) => text.chars().take(p).collect(),
++                None => text.to_owned(),
++            };
++            out.push_padded("", &truncated, width, left_align, false);
++        }
++        'c' | 'C' => {
++            let ArgVal::Scalar(word) = *val else {
++                return;
++            };
++            let code = if spec.length == LengthMod::Hh {
++                u32::from(word as u8)
++            } else {
++                u32::from(word as u16)
++            };
++            let mut ch_buf = String::new();
++            if code != 0
++                && let Some(ch) = char::from_u32(code)
++            {
++                ch_buf.push(ch);
++            }
++            out.push_padded("", &ch_buf, width, left_align, false);
++        }
++        'd' | 'i' => {
++            let ArgVal::Scalar(word) = *val else {
++                return;
++            };
++            let signed = match spec.length {
++                LengthMod::Ll => word as i64,
++                LengthMod::H => i64::from(word as i16),
++                LengthMod::Hh => i64::from(word as i8),
++                LengthMod::None | LengthMod::L => i64::from(word as i32),
++            };
++            let sign = if signed < 0 {
++                "-"
++            } else if spec.plus {
++                "+"
++            } else if spec.space {
++                " "
++            } else {
++                ""
++            };
++            let mag = signed.unsigned_abs();
++            let digits = format_uint_digits(mag, 10, false, precision);
++            out.push_padded(
++                sign,
++                &digits,
++                width,
++                left_align,
++                spec.zero_pad && precision.is_none(),
++            );
++        }
++        'u' | 'o' | 'x' | 'X' => {
++            let ArgVal::Scalar(word) = *val else {
++                return;
++            };
++            let unsigned = match spec.length {
++                LengthMod::Ll => word,
++                LengthMod::H => u64::from(word as u16),
++                LengthMod::Hh => u64::from(word as u8),
++                LengthMod::None | LengthMod::L => u64::from(word as u32),
++            };
++            let (radix, upper) = match spec.spec {
++                'o' => (8, false),
++                'x' => (16, false),
++                'X' => (16, true),
++                _ => (10, false),
++            };
++            let mut digits = format_uint_digits(unsigned, radix, upper, precision);
++            let prefix = if spec.alt && unsigned != 0 {
++                match spec.spec {
++                    'x' => "0x",
++                    'X' => "0X",
++                    'o' if !digits.starts_with('0') => {
++                        digits.insert(0, '0');
++                        ""
++                    }
++                    _ => "",
++                }
++            } else if spec.alt && spec.spec == 'o' && precision == Some(0) && unsigned == 0 {
++                "0"
++            } else {
++                ""
++            };
++            out.push_padded(
++                prefix,
++                &digits,
++                width,
++                left_align,
++                spec.zero_pad && precision.is_none(),
++            );
++        }
++        'p' => {
++            let ArgVal::Scalar(word) = *val else {
++                return;
++            };
++            let body = format!("{word:016x}");
++            out.push_padded("0x", &body, width, left_align, spec.zero_pad);
++        }
++        'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
++            let ArgVal::Scalar(word) = *val else {
++                return;
++            };
++            let f = f64::from_bits(word);
++            let upper = matches!(spec.spec, 'F' | 'E' | 'G');
++            let (prefix, body) = format_float(
++                f, spec.spec, precision, spec.plus, spec.space, spec.alt, upper,
++            );
++            out.push_padded(
++                prefix,
++                &body,
++                width,
++                left_align,
++                spec.zero_pad && f.is_finite(),
++            );
++        }
++        _ => {}
++    }
++}
++
++fn format_uint_digits(val: u64, radix: u32, upper: bool, precision: Option<usize>) -> String {
++    if precision == Some(0) && val == 0 {
++        return String::new();
++    }
++    let mut raw = match radix {
++        8 => format!("{val:o}"),
++        16 if upper => format!("{val:X}"),
++        16 => format!("{val:x}"),
++        _ => format!("{val}"),
++    };
++    if let Some(p) = precision
++        && raw.len() < p
++    {
++        let pad = p.saturating_sub(raw.len()).min(MAX_WIDTH_PREC);
++        let mut padded = String::with_capacity(pad + raw.len());
++        for _ in 0..pad {
++            padded.push('0');
++        }
++        padded.push_str(&raw);
++        raw = padded;
++    }
++    raw
++}
++
++fn format_float(
++    val: f64,
++    spec: char,
++    precision: Option<usize>,
++    plus: bool,
++    space: bool,
++    alt: bool,
++    upper: bool,
++) -> (&'static str, String) {
++    if val.is_nan() {
++        let s = if upper { "NAN" } else { "nan" };
++        let prefix = if val.is_sign_negative() {
++            "-"
++        } else if plus {
++            "+"
++        } else if space {
++            " "
++        } else {
++            ""
++        };
++        return (prefix, s.to_owned());
++    }
++    let prefix = if val.is_sign_negative() {
++        "-"
++    } else if plus {
++        "+"
++    } else if space {
++        " "
++    } else {
++        ""
++    };
++    let mag = val.abs();
++    if mag.is_infinite() {
++        return (prefix, if upper { "INF" } else { "inf" }.to_owned());
++    }
++
++    let prec = precision.unwrap_or(6).min(32);
++    let mut body = match spec {
++        'f' | 'F' => {
++            if mag >= 1e18 {
++                format_sci(mag, prec, upper, alt)
++            } else {
++                let mut s = format!("{mag:.prec$}");
++                if alt && prec == 0 && !s.contains('.') {
++                    s.push('.');
++                }
++                s
++            }
++        }
++        'e' | 'E' => format_sci(mag, prec, upper, alt),
++        _ => {
++            // %g / %G: significant digits = prec.max(1).
++            let sig = prec.max(1);
++            let exp = if mag == 0.0 {
++                0
++            } else {
++                mag.log10().floor() as i32
++            };
++            if exp < -4 || exp >= sig as i32 {
++                let mut s = format_sci(mag, sig - 1, upper, alt);
++                if !alt {
++                    trim_sci_zeros(&mut s);
++                }
++                s
++            } else {
++                let frac_prec = ((sig as i32) - 1 - exp).max(0) as usize;
++                let mut s = format!("{mag:.frac_prec$}");
++                if !alt && s.contains('.') {
++                    while s.ends_with('0') {
++                        s.pop();
++                    }
++                    if s.ends_with('.') {
++                        s.pop();
++                    }
++                } else if alt && !s.contains('.') {
++                    s.push('.');
++                }
++                s
++            }
++        }
++    };
++    if body.len() > MAX_OUTPUT_CHARS {
++        let end = body
++            .char_indices()
++            .nth(MAX_OUTPUT_CHARS)
++            .map_or(body.len(), |(idx, _)| idx);
++        body.truncate(end);
++    }
++    (prefix, body)
++}
++
++fn format_sci(mag: f64, prec: usize, upper: bool, alt: bool) -> String {
++    let mut s = if upper {
++        format!("{mag:.prec$E}")
++    } else {
++        format!("{mag:.prec$e}")
++    };
++    // Rust emits e.g. `1.23e4` / `1.23e-4`; normalize exponent to `e+04` / `e-04`.
++    if let Some(pos) = s.rfind(['e', 'E']) {
++        let exp_char = if upper { 'E' } else { 'e' };
++        let exp_str = &s[pos + 1..];
++        let (sign, digits) = if let Some(rest) = exp_str.strip_prefix('-') {
++            ('-', rest)
++        } else {
++            ('+', exp_str.strip_prefix('+').unwrap_or(exp_str))
++        };
++        let mut mantissa = s[..pos].to_owned();
++        if alt && prec == 0 && !mantissa.contains('.') {
++            mantissa.push('.');
++        }
++        let exp_val: u32 = digits.parse().unwrap_or(0);
++        s.clear();
++        let _ = write!(s, "{mantissa}{exp_char}{sign}{exp_val:02}");
++    }
++    s
++}
++
++fn trim_sci_zeros(s: &mut String) {
++    if let Some(pos) = s.rfind(['e', 'E']) {
++        let tail = s[pos..].to_owned();
++        let mut head = s[..pos].to_owned();
++        if head.contains('.') {
++            while head.ends_with('0') {
++                head.pop();
++            }
++            if head.ends_with('.') {
++                head.pop();
++            }
++        }
++        s.clear();
++        s.push_str(&head);
++        s.push_str(&tail);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn bounded_output_counts_multibyte_chars_accurately_across_items() {
++        // Multi-byte UTF-8 characters (`é` = 2 bytes, `日` = 3 bytes) across
++        // repeated literal and formatted segments stay capped at MAX_OUTPUT_CHARS.
++        let chunk = "é日a"; // 3 chars, 6 bytes
++        let mut fmt = String::new();
++        let mut args = Vec::new();
++        for i in 0..40 {
++            let _ = write!(fmt, "{chunk}%020d");
++            args.extend_from_slice(&(i as u64).to_le_bytes());
++        }
++        // Pad format to exceed MAX_OUTPUT_CHARS (1024 chars).
++        while fmt.chars().count() < MAX_OUTPUT_CHARS + 200 {
++            fmt.push('日');
++        }
++        let qwords = args.len() / 8;
++        let rendered = format_pix_string(&fmt, &args, 0, qwords, args.len());
++        assert_eq!(rendered.chars().count(), MAX_OUTPUT_CHARS);
++    }
++}
+diff --git a/crates/larp-gpu/src/pix/mod.rs b/crates/larp-gpu/src/pix/mod.rs
+new file mode 100644
+index 0000000..6a49e34
+--- /dev/null
++++ b/crates/larp-gpu/src/pix/mod.rs
+@@ -0,0 +1,353 @@
++//! Xbox PIX event/marker decoder and host PIX capture integration.
++//!
++//! When PIX capture libraries are attached on the host (`LARP_PIX=1`, or
++//! launched under PIX with `WinPixGpuCapturer.dll` /
++//! `WinPixTimingCapturer.dll` loaded), or when `LARP_PIX_MARKERS` opts in,
++//! D3D12.X `SetMarker` / `BeginEvent` / `EndEvent` / `InsertGpuMarker`
++//! payloads on `ID3D12GraphicsCommandList`, `ID3D12XboxDmaCommandList`, and
++//! `ID3D12CommandQueue` are decoded from the PIX3 binary wire format into
++//! UTF-16LE strings and forwarded to host D3D12 (and/or logged under
++//! `tracing`). When disabled, [`enabled`] is a single atomic load in release
++//! builds (`tracing::enabled!` for `TRACE` is checked only with the
++//! `diagnostics` feature).
++
++mod events;
++mod format;
++mod wire;
++
++use std::cell::RefCell;
++use std::ffi::OsStr;
++use std::os::windows::ffi::OsStrExt;
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
++use std::sync::{Once, OnceLock};
++
++use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
++
++#[cfg(test)]
++pub(crate) use events::MAX_QUEUE_EVENT_DEPTH;
++pub(crate) use events::{BeginOutcome, QueueEventStack};
++#[cfg(test)]
++pub(crate) use wire::MarkerColor;
++pub(crate) use wire::{
++    DecodedMarker, EventKind, METADATA_UNICODE, decode_gpu_marker, decode_marker, wire_bytes,
++};
++
++/// Hard cap on tracked per-command-list open PIX `BeginEvent` scopes so
++/// unbalanced title markers cannot grow `List::open_events` or `HostList::pix_depth`
++/// without bound.
++pub(crate) const MAX_LIST_EVENT_DEPTH: usize = 1024;
++
++/// Whether the GPU capture library is in this process. The host then takes
++/// only compiled pipelines that were made with it there, and without it
++/// only those made without (`crate::pipeline`, the blobs' folder).
++static CAPTURING: AtomicBool = AtomicBool::new(false);
++
++/// Whether any PIX capture runtime (`WinPixGpuCapturer` or `WinPixTimingCapturer`)
++/// is attached in this process.
++static ATTACHED: AtomicBool = AtomicBool::new(false);
++
++/// Fast-path state flags: uninitialized (`0x80`), or bitmask of `FLAG_*`.
++const FLAG_FORWARD: u8 = 1 << 0;
++const FLAG_LOG: u8 = 1 << 1;
++const FLAG_DISABLED: u8 = 1 << 2;
++const FLAG_UNINIT: u8 = 1 << 7;
++static FLAGS: AtomicU8 = AtomicU8::new(FLAG_UNINIT);
++static ENV_MODE: OnceLock<EnvMode> = OnceLock::new();
++static LOGGED_STATE: Once = Once::new();
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum EnvMode {
++    Default,
++    Disabled,
++    Forward,
++    LogOnly,
++    ForwardAndLog,
++}
++
++const PIX_MARKER_WORDS: &[&str] = &[
++    "0", "off", "false", "no", "1", "on", "true", "yes", "log", "all",
++];
++
++/// `LARP_PIX_MARKERS` (`0`/`off`/`false`/`no`, `1`/`on`/`true`/`yes`, `log` or
++/// `all`), as [`larp_core::switch::word`] reads it.
++fn parse_env(value: Option<&OsStr>) -> EnvMode {
++    match larp_core::switch::word_in("LARP_PIX_MARKERS", value, PIX_MARKER_WORDS) {
++        Some("0" | "off" | "false" | "no") => EnvMode::Disabled,
++        Some("1" | "on" | "true" | "yes") => EnvMode::Forward,
++        Some("log") => EnvMode::LogOnly,
++        Some("all") => EnvMode::ForwardAndLog,
++        _ => EnvMode::Default,
++    }
++}
++
++fn env_mode() -> EnvMode {
++    *ENV_MODE.get_or_init(|| {
++        let mode = parse_env(std::env::var_os("LARP_PIX_MARKERS").as_deref());
++        LOGGED_STATE.call_once(|| match mode {
++            EnvMode::Default => {}
++            EnvMode::Disabled => {
++                tracing::info!("pix markers: disabled (LARP_PIX_MARKERS=0)");
++            }
++            EnvMode::Forward => {
++                tracing::info!("pix markers: forwarding enabled (LARP_PIX_MARKERS=1)");
++            }
++            EnvMode::LogOnly => {
++                tracing::info!("pix markers: tracing log enabled (LARP_PIX_MARKERS=log)");
++            }
++            EnvMode::ForwardAndLog => {
++                tracing::info!(
++                    "pix markers: forwarding and tracing log enabled (LARP_PIX_MARKERS=all)"
++                );
++            }
++        });
++        mode
++    })
++}
++
++fn compute_flags(mode: EnvMode, attached: bool) -> u8 {
++    match mode {
++        EnvMode::Disabled => FLAG_DISABLED,
++        EnvMode::Default => {
++            if attached {
++                FLAG_FORWARD
++            } else {
++                0
++            }
++        }
++        EnvMode::Forward => FLAG_FORWARD,
++        EnvMode::LogOnly => FLAG_LOG,
++        EnvMode::ForwardAndLog => FLAG_FORWARD | FLAG_LOG,
++    }
++}
++
++fn refresh_flags() -> u8 {
++    let attached = CAPTURING.load(Ordering::Relaxed) || ATTACHED.load(Ordering::Relaxed);
++    let flags = compute_flags(env_mode(), attached);
++    FLAGS.store(flags, Ordering::Relaxed);
++    flags
++}
++
++#[inline]
++fn flags() -> u8 {
++    let f = FLAGS.load(Ordering::Relaxed);
++    if f & FLAG_UNINIT != 0 {
++        refresh_flags()
++    } else {
++        f
++    }
++}
++
++/// Whether PIX's GPU capture library was loaded ([`load`]).
++pub(crate) fn capturing() -> bool {
++    CAPTURING.load(Ordering::Relaxed)
++}
++
++/// Records that a PIX capture library is attached in the current process
++/// (e.g. launched under PIX directly).
++pub(crate) fn mark_attached() {
++    ATTACHED.store(true, Ordering::Relaxed);
++    refresh_flags();
++}
++
++/// Fast-path gate for command list / queue PIX marker interception.
++///
++/// Active when PIX capture is attached on host, `LARP_PIX_MARKERS` is enabled
++/// (`1` / `log` / `all`), or `diagnostics` trace logging is active. When off,
++/// this is a single relaxed atomic load in release builds (`tracing::enabled!`
++/// for `TRACE` runs only when compiled with the `diagnostics` feature).
++#[inline]
++pub(crate) fn enabled() -> bool {
++    let f = flags();
++    if f & FLAG_DISABLED != 0 {
++        return false;
++    }
++    (f & (FLAG_FORWARD | FLAG_LOG)) != 0
++        || (cfg!(feature = "diagnostics") && tracing::enabled!(tracing::Level::TRACE))
++}
++
++/// Whether decoded markers should be forwarded to host D3D12 APIs.
++#[inline]
++pub(crate) fn forward_enabled() -> bool {
++    let f = flags();
++    (f & FLAG_DISABLED) == 0 && (f & FLAG_FORWARD) != 0
++}
++
++/// Logs a decoded marker when `LARP_PIX_MARKERS=log` / `all` or `diagnostics` trace logging is on.
++#[inline]
++pub(crate) fn log_marker(source: &str, marker: &DecodedMarker) {
++    let f = flags();
++    if f & FLAG_LOG != 0 {
++        match marker.kind {
++            EventKind::BeginEvent => {
++                tracing::info!(target: "larp_gpu::pix", source, name = %marker.name, "pix: begin event");
++            }
++            EventKind::SetMarker => {
++                tracing::info!(target: "larp_gpu::pix", source, name = %marker.name, "pix: set marker");
++            }
++            EventKind::EndEvent => {
++                tracing::info!(target: "larp_gpu::pix", source, "pix: end event");
++            }
++        }
++    } else if cfg!(feature = "diagnostics") {
++        match marker.kind {
++            EventKind::BeginEvent => {
++                tracing::trace!(target: "larp_gpu::pix", source, name = %marker.name, "pix: begin event");
++            }
++            EventKind::SetMarker => {
++                tracing::trace!(target: "larp_gpu::pix", source, name = %marker.name, "pix: set marker");
++            }
++            EventKind::EndEvent => {
++                tracing::trace!(target: "larp_gpu::pix", source, "pix: end event");
++            }
++        }
++    }
++}
++
++/// Logs an `InsertTimingMarker` opcode when marker logging is enabled.
++#[inline]
++pub(crate) fn log_timing_marker(source: &str, opcode: u8) {
++    let f = flags();
++    if f & FLAG_LOG != 0 {
++        tracing::info!(target: "larp_gpu::pix", source, opcode, "pix: timing marker");
++    } else if cfg!(feature = "diagnostics") {
++        tracing::trace!(target: "larp_gpu::pix", source, opcode, "pix: timing marker");
++    }
++}
++
++/// Encodes `text` as a bounded, NUL-terminated UTF-16LE slice in thread-local scratch
++/// storage and passes it to `f` (zero allocations in steady state).
++pub(crate) fn with_utf16_nul<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
++    thread_local! {
++        static SCRATCH: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
++    }
++    SCRATCH.with(|cell| {
++        let mut buf = cell.borrow_mut();
++        buf.clear();
++        buf.extend(
++            text.encode_utf16()
++                .filter(|&unit| unit != 0)
++                .take(wire::MAX_OUTPUT_CHARS),
++        );
++        buf.push(0);
++        f(&buf)
++    })
++}
++
++/// Decodes a `SetMarker` or `BeginEvent` wire payload if PIX markers are [`enabled`].
++///
++/// # Safety
++/// Caller must uphold the safety contract of [`wire_bytes`].
++pub(crate) unsafe fn decode_marker_ptr(
++    default_kind: EventKind,
++    metadata: u32,
++    data: *const std::ffi::c_void,
++    size: u32,
++) -> Option<DecodedMarker> {
++    if !enabled() {
++        return None;
++    }
++    // SAFETY: caller upholds `wire_bytes`.
++    let bytes = unsafe { wire_bytes(data, size) };
++    decode_marker(default_kind, metadata, bytes)
++}
++
++/// Decodes an Xbox `InsertGpuMarker(opcode, pData, Size)` payload if PIX markers are [`enabled`].
++///
++/// # Safety
++/// Caller must uphold the safety contract of [`wire_bytes`].
++pub(crate) unsafe fn decode_gpu_marker_ptr(
++    opcode: u8,
++    data: *const std::ffi::c_void,
++    size: u32,
++) -> Option<DecodedMarker> {
++    if !enabled() {
++        return None;
++    }
++    // SAFETY: caller upholds `wire_bytes`.
++    let bytes = unsafe { wire_bytes(data, size) };
++    decode_gpu_marker(opcode, bytes)
++}
++
++/// The newest version folder of PIX's installation.
++fn installed() -> Option<PathBuf> {
++    let root = PathBuf::from(std::env::var_os("ProgramFiles")?).join("Microsoft PIX");
++    std::fs::read_dir(root)
++        .ok()?
++        .filter_map(|e| e.ok())
++        .map(|e| e.path())
++        .filter(|p| p.join("WinPixGpuCapturer.dll").is_file())
++        .max()
++}
++
++/// Loads the capture libraries if the switch is on; says which, or why not.
++pub(crate) fn load() {
++    if !larp_core::switch::on("LARP_PIX") {
++        return;
++    }
++    let Some(folder) = installed() else {
++        tracing::warn!(
++            "PIX (LARP_PIX): no WinPixGpuCapturer.dll under %ProgramFiles%\\Microsoft PIX; not loaded"
++        );
++        return;
++    };
++    for name in ["WinPixGpuCapturer.dll", "WinPixTimingCapturer.dll"] {
++        let path = folder.join(name);
++        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
++        // SAFETY: a null-terminated path.
++        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
++        if module.is_null() {
++            let error = std::io::Error::last_os_error();
++            tracing::warn!(path = %path.display(), %error, "PIX (LARP_PIX): a capture library did not load");
++        } else {
++            if name == "WinPixGpuCapturer.dll" {
++                CAPTURING.store(true, Ordering::Relaxed);
++            }
++            mark_attached();
++            tracing::debug!(path = %path.display(), "PIX (LARP_PIX): capture library loaded; PIX can attach to the process");
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn env_switch_parsing_uses_larp_core_switch_words_and_ignores_unknown() {
++        assert_eq!(parse_env(None), EnvMode::Default);
++        for empty in ["", " ", "\t\r\n"] {
++            assert_eq!(parse_env(Some(OsStr::new(empty))), EnvMode::Default);
++        }
++        for off in ["0", " 0 ", "0\r", "off", "OFF", "false", "No"] {
++            assert_eq!(parse_env(Some(OsStr::new(off))), EnvMode::Disabled);
++        }
++        for on in ["1", " 1 ", "on", "ON", "true", "YES"] {
++            assert_eq!(parse_env(Some(OsStr::new(on))), EnvMode::Forward);
++        }
++        for log in ["log", " LOG ", "Log\r"] {
++            assert_eq!(parse_env(Some(OsStr::new(log))), EnvMode::LogOnly);
++        }
++        for all in ["all", " ALL ", "All\r"] {
++            assert_eq!(parse_env(Some(OsStr::new(all))), EnvMode::ForwardAndLog);
++        }
++        // Unknown values warn via `larp_core::switch::word_in` and fall back to Default.
++        for unknown in ["garbage", "2", "1,log", "both", "trace"] {
++            assert_eq!(parse_env(Some(OsStr::new(unknown))), EnvMode::Default);
++        }
++    }
++
++    #[test]
++    fn compute_flags_respects_log_only_even_when_pix_attached() {
++        assert_eq!(compute_flags(EnvMode::LogOnly, true), FLAG_LOG);
++        assert_eq!(compute_flags(EnvMode::LogOnly, false), FLAG_LOG);
++        assert_eq!(compute_flags(EnvMode::Default, true), FLAG_FORWARD);
++        assert_eq!(compute_flags(EnvMode::Default, false), 0);
++        assert_eq!(compute_flags(EnvMode::Disabled, true), FLAG_DISABLED);
++        assert_eq!(compute_flags(EnvMode::Forward, false), FLAG_FORWARD);
++        assert_eq!(
++            compute_flags(EnvMode::ForwardAndLog, false),
++            FLAG_FORWARD | FLAG_LOG
++        );
++    }
++}
+diff --git a/crates/larp-gpu/src/pix/wire.rs b/crates/larp-gpu/src/pix/wire.rs
+new file mode 100644
+index 0000000..1994ec8
+--- /dev/null
++++ b/crates/larp-gpu/src/pix/wire.rs
+@@ -0,0 +1,856 @@
++use super::format::format_pix_string;
++
++/// D3D12 / PIX metadata versions.
++pub(crate) const METADATA_UNICODE: u32 = 0; // PIX_EVENT_UNICODE_VERSION / D3D12_EVENT_METADATA
++pub(crate) const METADATA_ANSI: u32 = 1; // PIX_EVENT_ANSI_VERSION
++pub(crate) const METADATA_PIX3BLOB: u32 = 2; // WINPIX_EVENT_PIX3BLOB_VERSION
++pub(crate) const METADATA_PIX3BLOB_V2: u32 = 6_345_127; // WINPIX_EVENT_PIX3BLOB_V2
++
++/// `PIXEventType` wire opcodes.
++pub(crate) const EVENT_END: u8 = 0x00;
++pub(crate) const EVENT_BEGIN: u8 = 0x01;
++pub(crate) const EVENT_MARKER: u8 = 0x02;
++
++/// `PIXEncodeEventInfo` bitfields.
++const EVENT_SIZE_MASK: u64 = 0x7F; // bits 00..06 (size in QWORDs)
++const EVENT_TYPE_SHIFT: u32 = 7;
++const EVENT_TYPE_MASK: u64 = 0x1F; // bits 07..11
++const EVENT_META_SHIFT: u32 = 12;
++const EVENT_META_MASK: u64 = 0xFF; // bits 12..19
++const EVENT_TIMESTAMP_SHIFT: u32 = 20;
++const EVENT_TIMESTAMP_MASK: u64 = 0x0000_0FFF_FFFF_FFFF; // bits 20..63
++
++/// `PIX_EVENT_METADATA_*` flags.
++const META_ON_CONTEXT: u8 = 0x01;
++const META_STRING_IS_ANSI: u8 = 0x02;
++const META_HAS_COLOR: u8 = 0xF0;
++
++/// `PIXEncodeStringInfo` bitfields.
++pub(super) const STRING_ALIGNMENT_SHIFT: u32 = 60;
++pub(super) const STRING_ALIGNMENT_MASK: u64 = 0x0F; // bits 60..63
++pub(super) const STRING_CHUNK_SIZE_SHIFT: u32 = 55;
++pub(super) const STRING_CHUNK_SIZE_MASK: u64 = 0x1F; // bits 55..59
++pub(super) const STRING_IS_ANSI_BIT: u64 = 1 << 54; // bit 54
++pub(super) const STRING_IS_SHORTCUT_BIT: u64 = 1 << 53; // bit 53
++
++/// Upper bounds for fuzz-safe decoding and formatting.
++pub(crate) const MAX_WIRE_BYTES: usize = 16 * 1024;
++pub(super) const MAX_OUTPUT_CHARS: usize = 1024;
++
++/// Kind of decoded PIX marker event.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum EventKind {
++    EndEvent,
++    BeginEvent,
++    SetMarker,
++}
++
++/// Color encoded inside a PIX3 blob.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum MarkerColor {
++    None,
++    Indexed(u8),
++    Argb(u64),
++}
++
++/// Decoded PIX event/marker payload.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) struct DecodedMarker {
++    pub(crate) kind: EventKind,
++    pub(crate) name: String,
++    pub(crate) color: MarkerColor,
++    pub(crate) timestamp: u64,
++}
++
++impl DecodedMarker {
++    /// Constructs an `EndEvent` marker with empty metadata.
++    pub(crate) fn end_event() -> Self {
++        Self {
++            kind: EventKind::EndEvent,
++            name: String::new(),
++            color: MarkerColor::None,
++            timestamp: 0,
++        }
++    }
++}
++
++/// Returns a bounded slice from a D3D12/PIX `(pData, Size)` payload.
++///
++/// # Safety
++/// If `data` is non-null and `size > 0`, `data` must point to at least
++/// `min(size as usize, MAX_WIRE_BYTES)` readable bytes.
++pub(crate) unsafe fn wire_bytes<'a>(data: *const std::ffi::c_void, size: u32) -> &'a [u8] {
++    let len = (size as usize).min(MAX_WIRE_BYTES);
++    if data.is_null() || len == 0 {
++        return &[];
++    }
++    // SAFETY: caller guarantees `data` is readable for `len` bytes.
++    unsafe { std::slice::from_raw_parts(data.cast(), len) }
++}
++
++/// Decodes a `SetMarker` or `BeginEvent` payload (`Metadata, pData, Size`).
++///
++/// The API entry point (`SetMarker` vs `BeginEvent`) always decides the
++/// resulting [`DecodedMarker::kind`], even if a PIX3 blob's internal event
++/// type header differs.
++pub(crate) fn decode_marker(
++    default_kind: EventKind,
++    metadata: u32,
++    data: &[u8],
++) -> Option<DecodedMarker> {
++    if data.is_empty() {
++        return (default_kind != EventKind::SetMarker).then(|| DecodedMarker {
++            kind: default_kind,
++            name: String::new(),
++            color: MarkerColor::None,
++            timestamp: 0,
++        });
++    }
++    match metadata {
++        METADATA_PIX3BLOB | METADATA_PIX3BLOB_V2 => decode_pix3_blob(data)
++            .map(|m| DecodedMarker {
++                kind: default_kind,
++                ..m
++            })
++            .or_else(|| {
++                (default_kind == EventKind::BeginEvent).then(|| DecodedMarker {
++                    kind: EventKind::BeginEvent,
++                    name: String::new(),
++                    color: MarkerColor::None,
++                    timestamp: 0,
++                })
++            }),
++        METADATA_ANSI => Some(DecodedMarker {
++            kind: default_kind,
++            name: decode_plain_ansi(data),
++            color: MarkerColor::None,
++            timestamp: 0,
++        }),
++        // METADATA_UNICODE (0 / D3D12_EVENT_METADATA) and custom metadata values.
++        _ => {
++            if looks_like_pix3_gpu_blob(data)
++                && let Some(decoded) = decode_pix3_blob(data).map(|m| DecodedMarker {
++                    kind: default_kind,
++                    ..m
++                })
++            {
++                return Some(decoded);
++            }
++            Some(DecodedMarker {
++                kind: default_kind,
++                name: decode_plain_unicode_or_ascii(data),
++                color: MarkerColor::None,
++                timestamp: 0,
++            })
++        }
++    }
++}
++
++/// Decodes an Xbox `InsertGpuMarker(opcode, pData, Size)` payload.
++///
++/// The `opcode` (`PIXEventType`) determines [`DecodedMarker::kind`]; unknown
++/// opcodes return `None`.
++pub(crate) fn decode_gpu_marker(opcode: u8, data: &[u8]) -> Option<DecodedMarker> {
++    let default_kind = match opcode {
++        EVENT_END => {
++            let timestamp = decode_pix3_blob(data).map_or(0, |m| m.timestamp);
++            return Some(DecodedMarker {
++                kind: EventKind::EndEvent,
++                name: String::new(),
++                color: MarkerColor::None,
++                timestamp,
++            });
++        }
++        EVENT_BEGIN => EventKind::BeginEvent,
++        EVENT_MARKER => EventKind::SetMarker,
++        _ => return None,
++    };
++    if let Some(decoded) = decode_pix3_blob(data).map(|m| DecodedMarker {
++        kind: default_kind,
++        ..m
++    }) {
++        return Some(decoded);
++    }
++    if !data.is_empty() {
++        return Some(DecodedMarker {
++            kind: default_kind,
++            name: decode_plain_unicode_or_ascii(data),
++            color: MarkerColor::None,
++            timestamp: 0,
++        });
++    }
++    (default_kind == EventKind::BeginEvent).then(|| DecodedMarker {
++        kind: EventKind::BeginEvent,
++        name: String::new(),
++        color: MarkerColor::None,
++        timestamp: 0,
++    })
++}
++
++/// Heuristic to recognize a PIX3 GPU blob passed with `D3D12_EVENT_METADATA (0)`,
++/// without misidentifying plain UTF-16LE strings.
++fn looks_like_pix3_gpu_blob(data: &[u8]) -> bool {
++    if data.len() < 8 || !data.len().is_multiple_of(8) {
++        return false;
++    }
++    let Some(header) = read_le_u64(data, 0) else {
++        return false;
++    };
++    let event_size = (header & EVENT_SIZE_MASK) as usize;
++    let event_type = ((header >> EVENT_TYPE_SHIFT) & EVENT_TYPE_MASK) as u8;
++    let event_meta = ((header >> EVENT_META_SHIFT) & EVENT_META_MASK) as u8;
++    let timestamp = (header >> EVENT_TIMESTAMP_SHIFT) & EVENT_TIMESTAMP_MASK;
++
++    let qwords = data.len() / 8;
++    event_size == qwords
++        && event_size >= 1
++        && event_type <= EVENT_MARKER
++        && (event_meta & 0x0C) == 0
++        && ((event_meta & META_HAS_COLOR) == META_HAS_COLOR || (event_meta & 0x80) == 0)
++        && timestamp == 0
++}
++
++pub(super) fn read_le_u64(data: &[u8], qword_index: usize) -> Option<u64> {
++    let offset = qword_index.checked_mul(8)?;
++    let bytes = data.get(offset..offset.checked_add(8)?)?;
++    Some(u64::from_le_bytes([
++        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
++    ]))
++}
++
++fn decode_plain_ansi(data: &[u8]) -> String {
++    let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
++    let capped = &data[..end.min(MAX_OUTPUT_CHARS * 4)];
++    let mut out = String::new();
++    let mut out_chars = 0usize;
++    for ch in String::from_utf8_lossy(capped).chars() {
++        if out_chars >= MAX_OUTPUT_CHARS {
++            break;
++        }
++        if ch != '\0' {
++            out.push(ch);
++            out_chars += 1;
++        }
++    }
++    out
++}
++
++fn decode_plain_utf16le(data: &[u8]) -> String {
++    let mut units = Vec::with_capacity((data.len() / 2).min(MAX_OUTPUT_CHARS));
++    for chunk in data.chunks_exact(2) {
++        let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
++        if unit == 0 {
++            break;
++        }
++        units.push(unit);
++        if units.len() >= MAX_OUTPUT_CHARS {
++            break;
++        }
++    }
++    String::from_utf16_lossy(&units)
++}
++
++fn decode_plain_unicode_or_ascii(data: &[u8]) -> String {
++    if data.len() >= 2 && data.len().is_multiple_of(2) {
++        // UTF-16LE strings of ASCII text have 0x00 in odd bytes, and any
++        // NUL-terminated UTF-16LE string ends with a 0x0000 code unit.
++        let has_zero_high_byte = data.chunks_exact(2).any(|c| c[1] == 0);
++        let looks_ascii_bytes = data
++            .iter()
++            .all(|&b| b == 0 || (0x20..=0x7E).contains(&b) || b == b'\t');
++        if has_zero_high_byte || !looks_ascii_bytes {
++            return decode_plain_utf16le(data);
++        }
++    }
++    decode_plain_ansi(data)
++}
++
++/// Decodes a PIX3 binary event blob.
++pub(crate) fn decode_pix3_blob(data: &[u8]) -> Option<DecodedMarker> {
++    let header = read_le_u64(data, 0)?;
++    let event_size = (header & EVENT_SIZE_MASK) as usize;
++    let raw_type = ((header >> EVENT_TYPE_SHIFT) & EVENT_TYPE_MASK) as u8;
++    let event_meta = ((header >> EVENT_META_SHIFT) & EVENT_META_MASK) as u8;
++    let timestamp = (header >> EVENT_TIMESTAMP_SHIFT) & EVENT_TIMESTAMP_MASK;
++
++    let kind = match raw_type {
++        EVENT_END => EventKind::EndEvent,
++        EVENT_BEGIN => EventKind::BeginEvent,
++        EVENT_MARKER => EventKind::SetMarker,
++        _ => return None,
++    };
++
++    if event_size == 0 {
++        return None;
++    }
++
++    if kind == EventKind::EndEvent {
++        return Some(DecodedMarker {
++            kind,
++            name: String::new(),
++            color: MarkerColor::None,
++            timestamp,
++        });
++    }
++
++    let max_bytes = event_size.saturating_mul(8).min(data.len());
++    let qword_limit = max_bytes / 8;
++    if qword_limit == 0 {
++        return None;
++    }
++
++    let mut cursor = 1usize;
++    let color = if (event_meta & META_HAS_COLOR) == META_HAS_COLOR {
++        if cursor >= qword_limit {
++            return None;
++        }
++        let argb = read_le_u64(data, cursor)?;
++        cursor += 1;
++        MarkerColor::Argb(argb)
++    } else {
++        let index = (event_meta >> 4) & 0x07;
++        if index == 0 {
++            MarkerColor::None
++        } else {
++            MarkerColor::Indexed(index)
++        }
++    };
++
++    // Note: on Xbox targets, `PIX_EVENT_METADATA_ON_CONTEXT`
++    // is set in `event_meta` while no context pointer precedes the format string.
++    let _on_context = (event_meta & META_ON_CONTEXT) != 0;
++    let fmt_is_ansi = (event_meta & META_STRING_IS_ANSI) != 0;
++
++    if cursor.saturating_mul(8) >= max_bytes {
++        return None;
++    }
++
++    let fmt = read_blob_string(data, &mut cursor, qword_limit, max_bytes, fmt_is_ansi, 0, 8);
++    let name = format_pix_string(&fmt, data, cursor, qword_limit, max_bytes);
++
++    Some(DecodedMarker {
++        kind,
++        name,
++        color,
++        timestamp,
++    })
++}
++
++/// Reads a NUL-terminated ANSI or UTF-16LE string from a PIX3 blob and advances
++/// `qword_cursor` past the chunks it occupied.
++pub(super) fn read_blob_string(
++    data: &[u8],
++    qword_cursor: &mut usize,
++    qword_limit: usize,
++    max_bytes: usize,
++    is_ansi: bool,
++    alignment: usize,
++    chunk_size: usize,
++) -> String {
++    let byte_start = (*qword_cursor).saturating_mul(8);
++    let byte_end = max_bytes.min(data.len());
++    if byte_start >= byte_end {
++        *qword_cursor = (*qword_cursor).min(qword_limit);
++        return String::new();
++    }
++    let slice = &data[byte_start..byte_end];
++    if alignment >= slice.len() {
++        *qword_cursor = qword_limit;
++        return String::new();
++    }
++    let str_slice = &slice[alignment..];
++
++    let (text, consumed_str_bytes) = if is_ansi {
++        let nul = str_slice.iter().position(|&b| b == 0);
++        let text_len = nul.unwrap_or(str_slice.len());
++        let consumed = nul.map_or(str_slice.len(), |n| n + 1);
++        let s = decode_plain_ansi(&str_slice[..text_len]);
++        (s, consumed)
++    } else {
++        let mut units = Vec::with_capacity((str_slice.len() / 2).min(MAX_OUTPUT_CHARS));
++        let mut consumed = str_slice.len();
++        for (idx, pair) in str_slice.chunks_exact(2).enumerate() {
++            let unit = u16::from_le_bytes([pair[0], pair[1]]);
++            if unit == 0 {
++                consumed = (idx + 1) * 2;
++                break;
++            }
++            if units.len() < MAX_OUTPUT_CHARS {
++                units.push(unit);
++            }
++        }
++        (String::from_utf16_lossy(&units), consumed)
++    };
++
++    let total_bytes = alignment.saturating_add(consumed_str_bytes);
++    let chunk = chunk_size.max(8);
++    let aligned_bytes = total_bytes.div_ceil(chunk).saturating_mul(chunk);
++    let qwords_used = aligned_bytes.div_ceil(8).max(1);
++    *qword_cursor = (*qword_cursor).saturating_add(qwords_used).min(qword_limit);
++    text
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Literal golden PIX3 V2 byte vectors verifying the documented wire bit
++    /// layouts (`WINPIX_EVENT_PIX3BLOB_VERSION = 2`,
++    /// `WINPIX_EVENT_PIX3BLOB_V2 = 6345127`, `D3D12_EVENT_METADATA = 0`,
++    /// `PIXEventType`, `PIXEncodeEventInfo`, `PIXEncodeStringInfo`) without
++    /// calling any test encoder helper.
++    #[rustfmt::skip]
++    const GOLDEN_PIX3_BEGIN_ANSI_V2: [u8; 72] = [
++        // QWORD 0: PIXEncodeEventInfo(ts=0x0123_4567_89AB, PIXEvent_BeginEvent=1, size=9, meta=0xF3)
++        //   (0x0123_4567_89AB << 20) | (0xF3 << 12) | (0x01 << 7) | 0x09 = 0x1234_5678_9ABF_3089
++        0x89, 0x30, 0xBF, 0x9A, 0x78, 0x56, 0x34, 0x12,
++        // QWORD 1: 64-bit ARGB color = 0x0000_0000_FF11_2233
++        0x33, 0x22, 0x11, 0xFF, 0x00, 0x00, 0x00, 0x00,
++        // QWORDs 2..=4: ANSI format string "Pass %s #%d %.1f\0" (17 bytes -> 3 QWORDs)
++        b'P', b'a', b's', b's', b' ', b'%', b's', b' ',
++        b'#', b'%', b'd', b' ', b'%', b'.', b'1', b'f',
++        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++        // QWORD 5: PIXEncodeStringInfo(isANSI=TRUE): (8 << 55) | (1 << 54) = 0x0440_0000_0000_0000
++        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x04,
++        // QWORD 6: ANSI string argument "Sky\0"
++        b'S', b'k', b'y', 0x00, 0x00, 0x00, 0x00, 0x00,
++        // QWORD 7: PIXCopyEventArgument<INT32>(-7) sign-extended to INT64 = 0xFFFF_FFFF_FFFF_FFF9
++        0xF9, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
++        // QWORD 8: PIXCopyEventArgument<float>(2.5f) promoted to IEEE-754 double = 0x4004_0000_0000_0000
++        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x40,
++    ];
++
++    /// Literal golden UTF-16LE GPU-context `PIXEvent_SetMarker` V2 image:
++    /// `timestamp = 0`, `PIXEvent_SetMarker = 2`, `size = 5` QWORDs,
++    /// `metadata = PIX_EVENT_METADATA_ON_CONTEXT (0x01) | IndexedColor(3) (0x30) = 0x31`.
++    #[rustfmt::skip]
++    const GOLDEN_PIX3_MARKER_UTF16_INDEXED: [u8; 40] = [
++        // QWORD 0: (0 << 20) | (0x31 << 12) | (0x02 << 7) | 0x05 = 0x0000_0000_0003_1105
++        0x05, 0x11, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
++        // QWORDs 1..=2: UTF-16LE format string L"Cue:%ls\0" (8 u16 units = 16 bytes)
++        b'C', 0x00, b'u', 0x00, b'e', 0x00, b':', 0x00,
++        b'%', 0x00, b'l', 0x00, b's', 0x00, 0x00, 0x00,
++        // QWORD 3: PIXEncodeStringInfo(isANSI=FALSE): (8 << 55) = 0x0400_0000_0000_0000
++        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
++        // QWORD 4: UTF-16LE string argument L"Sun\0"
++        b'S', 0x00, b'u', 0x00, b'n', 0x00, 0x00, 0x00,
++    ];
++
++    /// Literal golden `PIXEvent_EndEvent` V2 image:
++    /// `timestamp = 0x42`, `PIXEvent_EndEvent = 0`, `size = 1` QWORD, `metadata = 0`.
++    #[rustfmt::skip]
++    const GOLDEN_PIX3_END_V2: [u8; 8] = [
++        // (0x42 << 20) | 0x01 = 0x0000_0000_0420_0001
++        0x01, 0x00, 0x20, 0x04, 0x00, 0x00, 0x00, 0x00,
++    ];
++
++    /// Literal golden GPU-context `PIXEvent_EndEvent` (`timestamp = 0`, `size = 1`, `type = 0`).
++    #[rustfmt::skip]
++    const GOLDEN_PIX3_GPU_END_V2: [u8; 8] = [
++        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    ];
++
++    /// Encodes a `PIXEncodeEventInfo` header.
++    fn encode_event_info(timestamp: u64, event_type: u8, event_size: u8, event_meta: u8) -> u64 {
++        ((timestamp & EVENT_TIMESTAMP_MASK) << EVENT_TIMESTAMP_SHIFT)
++            | ((u64::from(event_type) & EVENT_TYPE_MASK) << EVENT_TYPE_SHIFT)
++            | ((u64::from(event_meta) & EVENT_META_MASK) << EVENT_META_SHIFT)
++            | (u64::from(event_size) & EVENT_SIZE_MASK)
++    }
++
++    /// Encodes `PIXEncodeStringInfo`.
++    fn encode_string_info(is_ansi: bool, chunk_size: u8, alignment: u8) -> u64 {
++        ((u64::from(alignment) & STRING_ALIGNMENT_MASK) << STRING_ALIGNMENT_SHIFT)
++            | ((u64::from(chunk_size) & STRING_CHUNK_SIZE_MASK) << STRING_CHUNK_SIZE_SHIFT)
++            | if is_ansi { STRING_IS_ANSI_BIT } else { 0 }
++    }
++
++    fn push_ansi_qwords(qwords: &mut Vec<u64>, s: &str) {
++        let mut bytes = s.as_bytes().to_vec();
++        bytes.push(0);
++        while !bytes.len().is_multiple_of(8) {
++            bytes.push(0);
++        }
++        for chunk in bytes.chunks_exact(8) {
++            qwords.push(u64::from_le_bytes(chunk.try_into().unwrap()));
++        }
++    }
++
++    fn push_utf16_qwords(qwords: &mut Vec<u64>, s: &str) {
++        let mut bytes = Vec::new();
++        for u in s.encode_utf16().chain(Some(0)) {
++            bytes.extend_from_slice(&u.to_le_bytes());
++        }
++        while !bytes.len().is_multiple_of(8) {
++            bytes.push(0);
++        }
++        for chunk in bytes.chunks_exact(8) {
++            qwords.push(u64::from_le_bytes(chunk.try_into().unwrap()));
++        }
++    }
++
++    fn to_wire_bytes(qwords: &[u64]) -> Vec<u8> {
++        let mut out = Vec::with_capacity(qwords.len() * 8);
++        for &q in qwords {
++            out.extend_from_slice(&q.to_le_bytes());
++        }
++        out
++    }
++
++    #[test]
++    fn golden_pix3_v2_vectors_and_trailing_bytes_positive_control() {
++        assert_eq!(METADATA_PIX3BLOB, 2);
++        assert_eq!(METADATA_PIX3BLOB_V2, 6_345_127);
++
++        let begin = decode_marker(
++            EventKind::BeginEvent,
++            METADATA_PIX3BLOB_V2,
++            &GOLDEN_PIX3_BEGIN_ANSI_V2,
++        )
++        .unwrap();
++        assert_eq!(begin.kind, EventKind::BeginEvent);
++        assert_eq!(begin.name, "Pass Sky #-7 2.5");
++        assert_eq!(begin.color, MarkerColor::Argb(0xFF11_2233));
++        assert_eq!(begin.timestamp, 0x0123_4567_89AB);
++
++        let marker_v1 = decode_marker(
++            EventKind::SetMarker,
++            METADATA_PIX3BLOB,
++            &GOLDEN_PIX3_MARKER_UTF16_INDEXED,
++        )
++        .unwrap();
++        assert_eq!(marker_v1.kind, EventKind::SetMarker);
++        assert_eq!(marker_v1.name, "Cue:Sun");
++        assert_eq!(marker_v1.color, MarkerColor::Indexed(3));
++        assert_eq!(marker_v1.timestamp, 0);
++
++        // Same GPU-context V2 blob passed via D3D12_EVENT_METADATA (0).
++        let marker_d3d12_meta0 = decode_marker(
++            EventKind::SetMarker,
++            METADATA_UNICODE,
++            &GOLDEN_PIX3_MARKER_UTF16_INDEXED,
++        )
++        .unwrap();
++        assert_eq!(marker_d3d12_meta0, marker_v1);
++
++        let end = decode_gpu_marker(EVENT_END, &GOLDEN_PIX3_END_V2).unwrap();
++        assert_eq!(end.kind, EventKind::EndEvent);
++        assert!(end.name.is_empty());
++        assert_eq!(end.timestamp, 0x42);
++
++        // Positive control: valid PIX3 V2 blob followed by `PIXEventsBlockEndMarker`
++        // (`0x0000_0000_000F_FF80`) and arbitrary trailing bytes stops strictly at
++        // `eventSize` QWORDs and still decodes cleanly.
++        let mut with_trailing = GOLDEN_PIX3_BEGIN_ANSI_V2.to_vec();
++        with_trailing.extend_from_slice(&[0x80, 0xFF, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00]);
++        with_trailing.extend_from_slice(&[0xFF, 0xDE, 0xAD, 0xBE, 0xEF, 0x13, 0x37]);
++        assert_eq!(
++            decode_marker(EventKind::BeginEvent, METADATA_PIX3BLOB_V2, &with_trailing).unwrap(),
++            begin
++        );
++        assert_eq!(
++            decode_gpu_marker(EVENT_BEGIN, &with_trailing).unwrap(),
++            begin
++        );
++    }
++
++    #[test]
++    fn call_decides_kind_overriding_mismatched_blob_type_and_rejecting_unknown_gpu_opcodes() {
++        // SetMarker with an END blob -> SetMarker (never emits a host EndEvent!).
++        for meta in [
++            METADATA_PIX3BLOB,
++            METADATA_PIX3BLOB_V2,
++            METADATA_UNICODE,
++            999,
++        ] {
++            let m = decode_marker(EventKind::SetMarker, meta, &GOLDEN_PIX3_GPU_END_V2).unwrap();
++            assert_eq!(m.kind, EventKind::SetMarker, "meta={meta}");
++        }
++        let gpu_set_with_end = decode_gpu_marker(EVENT_MARKER, &GOLDEN_PIX3_END_V2).unwrap();
++        assert_eq!(gpu_set_with_end.kind, EventKind::SetMarker);
++        assert_eq!(gpu_set_with_end.timestamp, 0x42);
++
++        // BeginEvent with a MARKER blob -> BeginEvent (never skips opening a scope!).
++        for meta in [
++            METADATA_PIX3BLOB,
++            METADATA_PIX3BLOB_V2,
++            METADATA_UNICODE,
++            999,
++        ] {
++            let m = decode_marker(
++                EventKind::BeginEvent,
++                meta,
++                &GOLDEN_PIX3_MARKER_UTF16_INDEXED,
++            )
++            .unwrap();
++            assert_eq!(m.kind, EventKind::BeginEvent, "meta={meta}");
++            assert_eq!(m.name, "Cue:Sun", "meta={meta}");
++            assert_eq!(m.color, MarkerColor::Indexed(3), "meta={meta}");
++        }
++        let gpu_begin_with_marker =
++            decode_gpu_marker(EVENT_BEGIN, &GOLDEN_PIX3_MARKER_UTF16_INDEXED).unwrap();
++        assert_eq!(gpu_begin_with_marker.kind, EventKind::BeginEvent);
++        assert_eq!(gpu_begin_with_marker.name, "Cue:Sun");
++
++        // Unknown GPU-marker opcodes -> None (even when payload is a valid PIX3 blob or text).
++        for bad_opcode in [3u8, 4, 7, 0x7F, 0xFF] {
++            assert_eq!(
++                decode_gpu_marker(bad_opcode, &GOLDEN_PIX3_BEGIN_ANSI_V2),
++                None
++            );
++            assert_eq!(
++                decode_gpu_marker(bad_opcode, &GOLDEN_PIX3_MARKER_UTF16_INDEXED),
++                None
++            );
++            assert_eq!(decode_gpu_marker(bad_opcode, &GOLDEN_PIX3_END_V2), None);
++            assert_eq!(decode_gpu_marker(bad_opcode, b"PlainLabel\0"), None);
++            assert_eq!(decode_gpu_marker(bad_opcode, &[]), None);
++        }
++    }
++
++    #[test]
++    fn plain_unicode_and_ansi_metadata_decode_cleanly() {
++        let wide: Vec<u8> = "ShadowPass\0"
++            .encode_utf16()
++            .flat_map(u16::to_le_bytes)
++            .collect();
++        let m = decode_marker(EventKind::BeginEvent, METADATA_UNICODE, &wide).unwrap();
++        assert_eq!(m.kind, EventKind::BeginEvent);
++        assert_eq!(m.name, "ShadowPass");
++        assert_eq!(m.color, MarkerColor::None);
++
++        let ansi = b"GBufferResolve\0garbage";
++        let m = decode_marker(EventKind::SetMarker, METADATA_ANSI, ansi).unwrap();
++        assert_eq!(m.kind, EventKind::SetMarker);
++        assert_eq!(m.name, "GBufferResolve");
++    }
++
++    #[test]
++    fn pix3_ansi_and_utf16_with_explicit_and_indexed_colors() {
++        // Explicit ARGB color + ANSI format string (PIX3BLOB).
++        let mut q = vec![0u64, 0xFF11_2233];
++        push_ansi_qwords(&mut q, "OpaquePass");
++        q[0] = encode_event_info(
++            0x1234,
++            EVENT_BEGIN,
++            q.len() as u8,
++            META_ON_CONTEXT | META_STRING_IS_ANSI | META_HAS_COLOR,
++        );
++        let wire = to_wire_bytes(&q);
++        let decoded = decode_marker(EventKind::BeginEvent, METADATA_PIX3BLOB, &wire).unwrap();
++        assert_eq!(decoded.kind, EventKind::BeginEvent);
++        assert_eq!(decoded.name, "OpaquePass");
++        assert_eq!(decoded.color, MarkerColor::Argb(0xFF11_2233));
++        assert_eq!(decoded.timestamp, 0x1234);
++
++        // Indexed color 5 + UTF-16LE format string + V2 metadata (6345127).
++        let mut q2 = vec![0u64];
++        push_utf16_qwords(&mut q2, "LightingPass");
++        q2[0] = encode_event_info(0, EVENT_MARKER, q2.len() as u8, META_ON_CONTEXT | (5 << 4));
++        let wire2 = to_wire_bytes(&q2);
++        let decoded2 = decode_marker(EventKind::SetMarker, METADATA_PIX3BLOB_V2, &wire2).unwrap();
++        assert_eq!(decoded2.kind, EventKind::SetMarker);
++        assert_eq!(decoded2.name, "LightingPass");
++        assert_eq!(decoded2.color, MarkerColor::Indexed(5));
++
++        // Same V2 GPU blob passed under D3D12_EVENT_METADATA (0) via Xbox PIXSetGPUMarkerOnContext.
++        let decoded0 = decode_marker(EventKind::SetMarker, METADATA_UNICODE, &wire2).unwrap();
++        assert_eq!(decoded0.name, "LightingPass");
++        assert_eq!(decoded0.color, MarkerColor::Indexed(5));
++    }
++
++    #[test]
++    fn pix3_fast_copy_ignores_garbage_after_nul_terminator() {
++        // Simulate PIXCopyEventStringArgumentFast reading past NUL in the same QWORD.
++        let mut q = vec![0u64];
++        let mut raw = *b"Hi\0XXXXX";
++        raw[3..8].copy_from_slice(b"TRASH");
++        q.push(u64::from_le_bytes(raw));
++        q[0] = encode_event_info(0, EVENT_MARKER, q.len() as u8, META_STRING_IS_ANSI);
++        let wire = to_wire_bytes(&q);
++        let decoded = decode_marker(EventKind::SetMarker, METADATA_PIX3BLOB, &wire).unwrap();
++        assert_eq!(decoded.name, "Hi");
++
++        // Same for UTF-16LE: garbage u16s after 0x0000 in the same QWORD.
++        let mut q2 = vec![0u64];
++        let units: [u16; 4] = [u16::from(b'A'), 0, 0xBEEF, 0xCAFE];
++        let mut bytes = [0u8; 8];
++        for (i, u) in units.iter().enumerate() {
++            bytes[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
++        }
++        q2.push(u64::from_le_bytes(bytes));
++        q2[0] = encode_event_info(0, EVENT_BEGIN, q2.len() as u8, 0);
++        let wire2 = to_wire_bytes(&q2);
++        let decoded2 = decode_marker(EventKind::BeginEvent, METADATA_PIX3BLOB, &wire2).unwrap();
++        assert_eq!(decoded2.name, "A");
++    }
++
++    #[test]
++    fn pix3_formatted_varargs_ints_floats_strings_pointers_chars() {
++        let mut q = vec![0u64, 0xFFAA_BBCC];
++        push_ansi_qwords(
++            &mut q,
++            "Draw %s %S %ls d=%d i=%i u=%u hex=%#06x HEX=%X ptr=%p f=%.2f c=%c %%",
++        );
++        // %s -> ANSI string arg
++        q.push(encode_string_info(true, 8, 0));
++        push_ansi_qwords(&mut q, "Mesh");
++        // %S -> UTF-16LE string arg
++        q.push(encode_string_info(false, 8, 0));
++        push_utf16_qwords(&mut q, "LOD0");
++        // %ls -> NULL pointer (0ull)
++        q.push(0);
++        // %d -> INT32(-42) sign-extended to INT64
++        q.push((-42_i64) as u64);
++        // %i -> INT64(17)
++        q.push(17_u64);
++        // %u -> UINT32(99)
++        q.push(99_u64);
++        // %#06x -> 0x002a
++        q.push(0x2a_u64);
++        // %X -> DEADBEEF
++        q.push(0xDEAD_BEEF_u64);
++        // %p -> 0x0000000140001000
++        q.push(0x0000_0001_4000_1000_u64);
++        // %f -> f64 (3.5f32 as f64)
++        q.push((3.5_f64).to_bits());
++        // %c -> 'Z'
++        q.push(u64::from(b'Z'));
++
++        q[0] = encode_event_info(
++            0,
++            EVENT_BEGIN,
++            q.len() as u8,
++            META_ON_CONTEXT | META_STRING_IS_ANSI | META_HAS_COLOR,
++        );
++        let wire = to_wire_bytes(&q);
++        let decoded = decode_gpu_marker(EVENT_BEGIN, &wire).unwrap();
++        assert_eq!(decoded.kind, EventKind::BeginEvent);
++        assert_eq!(
++            decoded.name,
++            "Draw Mesh LOD0 (null) d=-42 i=17 u=99 hex=0x002a HEX=DEADBEEF ptr=0x0000000140001000 f=3.50 c=Z %"
++        );
++    }
++
++    #[test]
++    fn pix3_positional_width_precision_and_string_alignment() {
++        let mut q = vec![0u64];
++        push_utf16_qwords(&mut q, "Pass %2$04d: %1$.4s (%3$lld)");
++        // Arg 1: string with alignment = 3 bytes and chunk_size = 16.
++        q.push(encode_string_info(true, 16, 3));
++        let mut aligned_chunk = [0xEEu8; 16];
++        aligned_chunk[3..10].copy_from_slice(b"Shadows");
++        aligned_chunk[10] = 0;
++        q.push(u64::from_le_bytes(aligned_chunk[0..8].try_into().unwrap()));
++        q.push(u64::from_le_bytes(aligned_chunk[8..16].try_into().unwrap()));
++        // Arg 2: 7
++        q.push(7);
++        // Arg 3: 5_000_000_000
++        q.push(5_000_000_000);
++
++        q[0] = encode_event_info(0, EVENT_MARKER, q.len() as u8, META_ON_CONTEXT);
++        let wire = to_wire_bytes(&q);
++        let decoded = decode_marker(EventKind::SetMarker, METADATA_PIX3BLOB_V2, &wire).unwrap();
++        assert_eq!(decoded.name, "Pass 0007: Shad (5000000000)");
++    }
++
++    #[test]
++    fn insert_gpu_marker_end_event_and_unaligned_buffers() {
++        let end_q = [encode_event_info(0, EVENT_END, 1, 0)];
++        let end_wire = to_wire_bytes(&end_q);
++        let end = decode_gpu_marker(EVENT_END, &end_wire).unwrap();
++        assert_eq!(end.kind, EventKind::EndEvent);
++
++        // Unaligned byte slice offset by +1 byte.
++        let mut unaligned = vec![0xAAu8];
++        let mut q = vec![0u64];
++        push_ansi_qwords(&mut q, "Unaligned");
++        q[0] = encode_event_info(0, EVENT_MARKER, q.len() as u8, META_STRING_IS_ANSI);
++        unaligned.extend_from_slice(&to_wire_bytes(&q));
++        let m = decode_gpu_marker(EVENT_MARKER, &unaligned[1..]).unwrap();
++        assert_eq!(m.name, "Unaligned");
++    }
++
++    #[test]
++    fn fuzz_and_adversarial_inputs_never_panic_and_stay_bounded() {
++        // Empty and tiny truncated buffers.
++        assert!(decode_marker(EventKind::SetMarker, METADATA_UNICODE, &[]).is_none());
++        assert_eq!(
++            decode_marker(EventKind::BeginEvent, METADATA_UNICODE, &[])
++                .unwrap()
++                .kind,
++            EventKind::BeginEvent
++        );
++        assert_eq!(
++            decode_gpu_marker(EVENT_END, &[]).unwrap().kind,
++            EventKind::EndEvent
++        );
++        for len in 0..16 {
++            let buf = vec![0xFFu8; len];
++            let _ = decode_marker(EventKind::SetMarker, METADATA_PIX3BLOB, &buf);
++            let _ = decode_marker(EventKind::BeginEvent, METADATA_PIX3BLOB_V2, &buf);
++            let _ = decode_marker(EventKind::SetMarker, METADATA_UNICODE, &buf);
++            let _ = decode_marker(EventKind::SetMarker, METADATA_ANSI, &buf);
++            let _ = decode_gpu_marker(EVENT_BEGIN, &buf);
++        }
++
++        // Format string missing varargs, invalid specifiers, huge widths, %n safety.
++        let mut q = vec![0u64];
++        push_ansi_qwords(&mut q, "%99999999d %n %s %d %q %");
++        q[0] = encode_event_info(0, EVENT_MARKER, q.len() as u8, META_STRING_IS_ANSI);
++        let wire = to_wire_bytes(&q);
++        let d = decode_marker(EventKind::SetMarker, METADATA_PIX3BLOB, &wire).unwrap();
++        assert!(d.name.chars().count() <= MAX_OUTPUT_CHARS);
++        assert!(d.name.contains("<missing>"));
++
++        // Deterministic pseudo-random fuzz over arbitrary bytes and metadata versions,
++        // paired with a positive control appending each fuzz payload as trailing bytes
++        // behind a valid golden PIX3 V2 blob.
++        let mut seed: u64 = 0xDEAD_BEEF_CAFE_BABE;
++        let mut next_u64 = || -> u64 {
++            seed ^= seed << 13;
++            seed ^= seed >> 7;
++            seed ^= seed << 17;
++            seed
++        };
++        for iter in 0..2000 {
++            let len = (next_u64() % 160) as usize;
++            let mut bytes = Vec::with_capacity(len);
++            while bytes.len() < len {
++                bytes.extend_from_slice(&next_u64().to_le_bytes());
++            }
++            bytes.truncate(len);
++            for meta in [
++                METADATA_UNICODE,
++                METADATA_ANSI,
++                METADATA_PIX3BLOB,
++                METADATA_PIX3BLOB_V2,
++                999,
++            ] {
++                if let Some(m) = decode_marker(EventKind::SetMarker, meta, &bytes) {
++                    assert_eq!(m.kind, EventKind::SetMarker);
++                    assert!(m.name.chars().count() <= MAX_OUTPUT_CHARS);
++                }
++            }
++            for op in [EVENT_END, EVENT_BEGIN, EVENT_MARKER] {
++                if let Some(m) = decode_gpu_marker(op, &bytes) {
++                    assert!(m.name.chars().count() <= MAX_OUTPUT_CHARS);
++                }
++            }
++            assert!(decode_gpu_marker(7, &bytes).is_none());
++
++            // Positive control every 32 iterations: arbitrary fuzzed trailing bytes
++            // appended after GOLDEN_PIX3_MARKER_UTF16_INDEXED never corrupt decoding.
++            if iter % 32 == 0 {
++                let mut valid_plus_tail = GOLDEN_PIX3_MARKER_UTF16_INDEXED.to_vec();
++                valid_plus_tail.extend_from_slice(&bytes);
++                let ok =
++                    decode_marker(EventKind::SetMarker, METADATA_PIX3BLOB_V2, &valid_plus_tail)
++                        .unwrap();
++                assert_eq!(ok.kind, EventKind::SetMarker);
++                assert_eq!(ok.name, "Cue:Sun");
++                assert_eq!(ok.color, MarkerColor::Indexed(3));
++            }
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 70bf143..10fe341 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -28,6 +28,12 @@ pub(crate) struct QueueDesc {
+     nodes: u32,
+ }
+ 
++static NEXT_PIX_OWNER: AtomicU64 = AtomicU64::new(1);
++
++fn next_pix_owner() -> u64 {
++    NEXT_PIX_OWNER.fetch_add(1, Ordering::Relaxed)
++}
++
+ /// The title reads the list type right after the header.
+ #[repr(C)]
+ struct Queue {
+@@ -37,9 +43,58 @@ struct Queue {
+     /// What the queue was given after a wait for a fence that had not been
+     /// reached, in order; it runs when the fence gets there.
+     held: std::sync::Mutex<Vec<Held>>,
++    /// Unique ID of this title queue so shared host queues can unwind and
++    /// re-open scopes safely across interleaved `BeginEvent` / `EndEvent`
++    /// and queue drops.
++    pix_owner: u64,
++    /// Set once [`crate::pix::QueueEventStack`] holds tracked scope or
++    /// rejected-overflow state for this queue on its host queue.
++    pix_active: AtomicBool,
+ }
+ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
+ 
++impl Queue {
++    fn record_pix_begin(&self, begin: impl FnOnce(u64) -> crate::pix::BeginOutcome) {
++        if begin(self.pix_owner).is_tracked() {
++            self.pix_active.store(true, Ordering::Release);
++        }
++    }
++
++    fn record_pix_end(&self, end: impl FnOnce(u64)) {
++        if self.pix_active.load(Ordering::Acquire) {
++            end(self.pix_owner);
++        }
++    }
++
++    fn drop_pix_owner(&mut self, drop_owner: impl FnOnce(u64, u32)) {
++        if std::mem::replace(self.pix_active.get_mut(), false) {
++            drop_owner(self.pix_owner, self.kind);
++        }
++    }
++
++    fn drop_pix_with_cell(&mut self, cell: &std::sync::OnceLock<Option<crate::host::Host>>) {
++        self.drop_pix_owner(|owner, kind| {
++            if let Some(host) = crate::host::initialized(cell) {
++                host.queue_pix_drop_owner(kind, owner);
++            }
++        });
++    }
++}
++
++impl Drop for Queue {
++    fn drop(&mut self) {
++        self.drop_pix_with_cell(crate::host::host_cell());
++    }
++}
++
++/// One queued PIX operation on a waiting title queue.
++#[derive(Clone, Debug, PartialEq, Eq)]
++enum PixOp {
++    SetMarker(String),
++    BeginEvent(String),
++    EndEvent,
++}
++
+ /// One thing a waiting queue holds back.
+ enum Held {
+     /// The queue waits for the fence (its address) to reach the value.
+@@ -54,6 +109,8 @@ enum Held {
+     Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
+     /// A signal of the queue's, due after what it holds before it.
+     Signal(usize, u64),
++    /// A PIX marker/event operation ordered behind held waits/submissions.
++    Pix(PixOp),
+ }
+ 
+ /// The queues that hold something (their addresses). A queue is taken off
+@@ -323,6 +380,10 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
+ }
+ 
+ fn drain_held(all: bool) {
++    drain_held_with(all, emit_pix_op);
++}
++
++fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
+     // Whether a queue is left standing at a memory value: the last pass
+     // over the queues says (it moves nothing).
+     let mut at_value;
+@@ -448,6 +509,11 @@ fn drain_held(all: bool) {
+                             crate::fence::set(fence as This, value);
+                         }
+                     }
++                    Held::Pix(op) => {
++                        // SAFETY: `q` is a live `Queue` kept alive while `drain_held` runs.
++                        let q_ref = unsafe { &*(q as *const Queue) };
++                        on_pix(q_ref, op);
++                    }
+                 }
+                 moved = true;
+             }
+@@ -548,6 +614,11 @@ pub(crate) fn held_report() -> Vec<String> {
+             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
+             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
+             Some(&Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
++            Some(Held::Pix(op)) => match op {
++                PixOp::SetMarker(name) => format!("a PIX marker ({name})"),
++                PixOp::BeginEvent(name) => format!("a PIX event ({name})"),
++                PixOp::EndEvent => "a PIX event end".to_string(),
++            },
+         };
+         let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
+         let signals: Vec<String> = held
+@@ -610,6 +681,8 @@ pub(crate) extern "system" fn create(
+         kind: desc.kind,
+         desc,
+         held: Default::default(),
++        pix_owner: next_pix_owner(),
++        pix_active: AtomicBool::new(false),
+     });
+     object::hand_out(QUEUE, queue, iid, &QUEUE_IIDS, out)
+ }
+@@ -777,8 +850,105 @@ extern "system" fn signal2_x(
+ ) -> HRESULT {
+     signal(this, fence, value)
+ }
+-/// Markers and events only matter to profilers.
+-extern "system" fn marker(_: This) {}
++fn pix_op_from(marker: crate::pix::DecodedMarker) -> PixOp {
++    match marker.kind {
++        crate::pix::EventKind::SetMarker => PixOp::SetMarker(marker.name),
++        crate::pix::EventKind::BeginEvent => PixOp::BeginEvent(marker.name),
++        crate::pix::EventKind::EndEvent => PixOp::EndEvent,
++    }
++}
++
++fn emit_pix_op(q: &Queue, op: PixOp) {
++    let Some(host) = crate::host::host() else {
++        return;
++    };
++    match op {
++        PixOp::SetMarker(name) => host.queue_pix_set_marker(q.kind, &name),
++        PixOp::BeginEvent(name) => {
++            q.record_pix_begin(|owner| host.queue_pix_begin_event(q.kind, owner, &name));
++        }
++        PixOp::EndEvent => {
++            q.record_pix_end(|owner| host.queue_pix_end_event(q.kind, owner));
++        }
++    }
++}
++
++fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
++    apply_pix_marker_with(this, marker, crate::pix::forward_enabled(), emit_pix_op);
++}
++
++fn apply_pix_marker_with(
++    this: This,
++    marker: crate::pix::DecodedMarker,
++    forward: bool,
++    emit_now: impl FnOnce(&Queue, PixOp),
++) {
++    crate::pix::log_marker("queue", &marker);
++    if !forward || this.is_null() {
++        return;
++    }
++    let q = queue(this);
++    let op = pix_op_from(marker);
++    let mut held = lock(&q.held);
++    if !held.is_empty() {
++        held.push(Held::Pix(op));
++        return;
++    }
++    drop(held);
++    emit_now(q, op);
++}
++
++extern "system" fn set_marker(
++    this: This,
++    metadata: u32,
++    data: *const std::ffi::c_void,
++    size: u32,
++) {
++    // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while queued.
++    if let Some(decoded) = unsafe {
++        crate::pix::decode_marker_ptr(crate::pix::EventKind::SetMarker, metadata, data, size)
++    } {
++        apply_pix_marker(this, decoded);
++    }
++}
++
++extern "system" fn begin_event(
++    this: This,
++    metadata: u32,
++    data: *const std::ffi::c_void,
++    size: u32,
++) {
++    // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while queued.
++    if let Some(decoded) = unsafe {
++        crate::pix::decode_marker_ptr(crate::pix::EventKind::BeginEvent, metadata, data, size)
++    } {
++        apply_pix_marker(this, decoded);
++    }
++}
++
++extern "system" fn end_event(this: This) {
++    if crate::pix::enabled() {
++        apply_pix_marker(this, crate::pix::DecodedMarker::end_event());
++    }
++}
++
++extern "system" fn insert_gpu_marker(
++    this: This,
++    opcode: u8,
++    data: *const std::ffi::c_void,
++    size: u32,
++) {
++    // SAFETY: caller passes `data` readable for `size` bytes (or null/0) while queued.
++    if let Some(decoded) = unsafe { crate::pix::decode_gpu_marker_ptr(opcode, data, size) } {
++        apply_pix_marker(this, decoded);
++    }
++}
++
++extern "system" fn insert_timing_marker(_this: This, opcode: u8) {
++    if crate::pix::enabled() {
++        crate::pix::log_timing_marker("queue", opcode);
++    }
++}
+ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+     if fence.is_null() {
+         return E_INVALIDARG;
+@@ -1182,9 +1352,9 @@ const METHODS: [(usize, *const ()); 16] = [
+     (2, release as *const ()),
+     (7, object::parent_device as *const ()), // 0x38
+     (10, execute as *const ()),              // 0x50
+-    (11, marker as *const ()),               // 0x58 set marker
+-    (12, marker as *const ()),               // 0x60 begin event
+-    (13, marker as *const ()),               // 0x68 end event
++    (11, set_marker as *const ()),           // 0x58 set marker
++    (12, begin_event as *const ()),          // 0x60 begin event
++    (13, end_event as *const ()),            // 0x68 end event
+     (14, signal as *const ()),               // 0x70
+     (15, wait as *const ()),                 // 0x78
+     (16, timestamp_frequency as *const ()),  // 0x80
+@@ -1199,17 +1369,25 @@ const METHODS: [(usize, *const ()); 16] = [
+     (32, signal2_x as *const ()),            // 0x100
+ ];
+ 
+-/// Newer titles' queues have two more methods before Signal, which moved
+-/// from 0x70 to 0x80: every slot from 0x70 on is two later (taken here as
+-/// starting exactly at 0x70, the methods before it kept in place).
+-/// Inferred from the title's calls: Signal 0x80 `(fence,
+-/// value)`, timestamp frequency 0x90 (title+0x24841a6), suspend and resume
+-/// 0xb8/0xc0, PresentX 0x100, the frame-token submission 0x118 `(count,
+-/// lists, token, flags)` (title+0x24821dd).
++/// Newer titles' queues (`ID3D12CommandQueue`) have two more methods after
++/// `SetMarker` (11 / 0x58), `BeginEvent` (12 / 0x60), and `EndEvent`
++/// (13 / 0x68) and before `Signal`: slot 14 (0x70) = `InsertGpuMarker` and
++/// slot 15 (0x78) = `InsertTimingMarker`, so every slot from 0x70 (`>= 14`)
++/// on is two later (the methods before it kept in place). Inferred from the
++/// title's calls: `Signal` 0x80 `(fence, value)`, timestamp frequency 0x90
++/// (title+0x24841a6), suspend and resume 0xb8/0xc0, `PresentX` 0x100, the
++/// frame-token submission 0x118 `(count, lists, token, flags)`
++/// (title+0x24821dd).
+ const fn newer_slot(slot: usize) -> usize {
+     if slot >= 14 { slot + 2 } else { slot }
+ }
+ 
++/// Methods only present in newer title command queue vtables (`0x70`/`0x78`).
++const NEWER_METHODS: [(usize, *const ()); 2] = [
++    (14, insert_gpu_marker as *const ()),
++    (15, insert_timing_marker as *const ()),
++];
++
+ /// The table has the newer queues' length, 38 methods (to 0x128): a call of
+ /// one we do not have is answered and said, not a jump past the table.
+ const fn queue_table(newer: bool) -> [*const (); 38] {
+@@ -1220,6 +1398,11 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
+         f[if newer { newer_slot(slot) } else { slot }] = method;
+         i += 1;
+     }
++    let mut i = 0;
++    while newer && i < NEWER_METHODS.len() {
++        f[NEWER_METHODS[i].0] = NEWER_METHODS[i].1;
++        i += 1;
++    }
+     f
+ }
+ 
+@@ -1296,6 +1479,370 @@ mod tests {
+         assert_eq!(resume(std::ptr::null_mut()), S_OK);
+     }
+ 
++    #[test]
++    fn old_and_newer_queue_marker_slots_match_title_layout() {
++        let older = queue_table(false);
++        assert_eq!(older[11], set_marker as *const ());
++        assert_eq!(older[12], begin_event as *const ());
++        assert_eq!(older[13], end_event as *const ());
++        assert_eq!(older[14], signal as *const ());
++        assert_eq!(older[15], wait as *const ());
++
++        let newer = queue_table(true);
++        assert_eq!(newer[11], set_marker as *const ());
++        assert_eq!(newer[12], begin_event as *const ());
++        assert_eq!(newer[13], end_event as *const ());
++        assert_eq!(newer[14], insert_gpu_marker as *const ());
++        assert_eq!(newer[15], insert_timing_marker as *const ());
++        assert_eq!(newer[16], signal as *const ());
++        assert_eq!(newer[17], wait as *const ());
++    }
++
++    #[test]
++    fn two_same_kind_queues_interleave_pix_begin_end_and_drop_safely() {
++        let desc = QueueDesc {
++            kind: 0,
++            priority: 0,
++            flags: 0,
++            nodes: 0,
++        };
++        let mut q1 = Queue {
++            object: Object::new(&FUNCTIONS),
++            kind: desc.kind,
++            desc,
++            held: Default::default(),
++            pix_owner: next_pix_owner(),
++            pix_active: AtomicBool::new(false),
++        };
++        let mut q2 = Queue {
++            object: Object::new(&FUNCTIONS),
++            kind: desc.kind,
++            desc,
++            held: Default::default(),
++            pix_owner: next_pix_owner(),
++            pix_active: AtomicBool::new(false),
++        };
++        assert_eq!(q1.kind, 0);
++        assert_eq!(q2.kind, 0);
++        assert_eq!(
++            crate::queues::for_kind(q1.kind),
++            crate::queues::for_kind(q2.kind)
++        );
++        assert_ne!(q1.pix_owner, q2.pix_owner);
++
++        let mut stack = crate::pix::QueueEventStack::default();
++        let emitted: std::cell::RefCell<Vec<&'static str>> = std::cell::RefCell::new(Vec::new());
++        let on_begin = |n: &str| {
++            emitted.borrow_mut().push(match n {
++                "Frame" => "B:Frame",
++                "Compute" => "B:Compute",
++                "Shadows" => "B:Shadows",
++                _ => unreachable!(),
++            });
++        };
++        let on_end = || emitted.borrow_mut().push("E");
++
++        q1.record_pix_begin(|owner| stack.begin(owner, "Frame", on_begin));
++        q2.record_pix_begin(|owner| stack.begin(owner, "Compute", on_begin));
++        q1.record_pix_begin(|owner| stack.begin(owner, "Shadows", on_begin));
++        assert!(q1.pix_active.load(Ordering::Acquire));
++        assert!(q2.pix_active.load(Ordering::Acquire));
++
++        q2.record_pix_end(|owner| {
++            assert!(stack.end(owner, on_begin, on_end));
++        });
++        assert_eq!(
++            *emitted.borrow(),
++            vec!["B:Frame", "B:Compute", "B:Shadows", "E", "E", "B:Shadows"]
++        );
++        assert_eq!(stack.depth(), 2);
++
++        q2.record_pix_begin(|owner| stack.begin(owner, "Compute", on_begin));
++        assert_eq!(stack.depth(), 3);
++        let mut closed_q1 = 0;
++        q1.drop_pix_owner(|owner, _| {
++            closed_q1 = stack.drop_owner(owner, on_begin, on_end);
++        });
++        assert_eq!(closed_q1, 2);
++        assert_eq!(stack.depth(), 1);
++
++        let mut closed_q2 = 0;
++        q2.drop_pix_owner(|owner, _| {
++            closed_q2 = stack.drop_owner(
++                owner,
++                |_| unreachable!("no remaining scopes after q2 drops"),
++                on_end,
++            );
++        });
++        assert_eq!(closed_q2, 1);
++        assert_eq!(stack.depth(), 0);
++
++        let log = emitted.borrow();
++        let begins = log.iter().filter(|op| op.starts_with("B:")).count();
++        let ends = log.iter().filter(|op| **op == "E").count();
++        assert_eq!(begins, ends);
++    }
++
++    #[test]
++    fn same_kind_queues_track_overflow_begin_end_and_drop_without_corrupting_peer_scopes() {
++        let desc = QueueDesc {
++            kind: 0,
++            priority: 0,
++            flags: 0,
++            nodes: 0,
++        };
++        let mut q1 = Queue {
++            object: Object::new(&FUNCTIONS),
++            kind: desc.kind,
++            desc,
++            held: Default::default(),
++            pix_owner: next_pix_owner(),
++            pix_active: AtomicBool::new(false),
++        };
++        let mut q2 = Queue {
++            object: Object::new(&FUNCTIONS),
++            kind: desc.kind,
++            desc,
++            held: Default::default(),
++            pix_owner: next_pix_owner(),
++            pix_active: AtomicBool::new(false),
++        };
++        assert_eq!(q1.kind, 0);
++        assert_eq!(q2.kind, 0);
++        assert_eq!(
++            crate::queues::for_kind(q1.kind),
++            crate::queues::for_kind(q2.kind)
++        );
++        assert_ne!(q1.pix_owner, q2.pix_owner);
++
++        let mut stack = crate::pix::QueueEventStack::default();
++        let host_begins = std::cell::Cell::new(0usize);
++        let host_ends = std::cell::Cell::new(0usize);
++        let on_begin = |_: &str| host_begins.set(host_begins.get() + 1);
++        let on_end = || host_ends.set(host_ends.get() + 1);
++
++        // q1 fills the shared host queue stack to MAX_QUEUE_EVENT_DEPTH (1024).
++        for i in 0..crate::pix::MAX_QUEUE_EVENT_DEPTH {
++            let name = format!("q1-{i}");
++            q1.record_pix_begin(|owner| {
++                let out = stack.begin(owner, &name, on_begin);
++                assert_eq!(out, crate::pix::BeginOutcome::Pushed);
++                out
++            });
++        }
++        assert!(q1.pix_active.load(Ordering::Acquire));
++        assert!(!q2.pix_active.load(Ordering::Acquire));
++        assert_eq!(stack.depth(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(stack.top(), Some((q1.pix_owner, "q1-1023")));
++        assert_eq!(host_begins.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(host_ends.get(), 0);
++
++        // Single-owner overflow through q1's queue forwarding path: 1025th begin
++        // is absorbed and its matching end leaves all 1024 q1 scopes intact.
++        q1.record_pix_begin(|owner| {
++            let out = stack.begin(owner, "q1-overflow", on_begin);
++            assert_eq!(out, crate::pix::BeginOutcome::Overflowed);
++            out
++        });
++        assert_eq!(stack.overflow_count(q1.pix_owner), 1);
++        assert_eq!(host_begins.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
++        q1.record_pix_end(|owner| {
++            assert!(stack.end(owner, on_begin, on_end));
++        });
++        assert_eq!(stack.overflow_count(q1.pix_owner), 0);
++        assert_eq!(stack.depth(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(stack.top(), Some((q1.pix_owner, "q1-1023")));
++        assert_eq!(host_ends.get(), 0);
++
++        // Cross-owner overflow: q2 (with 0 tracked scopes!) calls BeginEvent while
++        // q1 holds all 1024 slots. q2 becomes pix_active so its EndEvent / Drop
++        // consumes q2's overflow without touching q1 or emitting host EndEvent.
++        q2.record_pix_begin(|owner| {
++            let out = stack.begin(owner, "q2-overflow-1", on_begin);
++            assert_eq!(out, crate::pix::BeginOutcome::Overflowed);
++            out
++        });
++        assert!(q2.pix_active.load(Ordering::Acquire));
++        assert_eq!(stack.overflow_count(q2.pix_owner), 1);
++        assert_eq!(host_begins.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
++
++        q2.record_pix_end(|owner| {
++            assert!(stack.end(owner, on_begin, on_end));
++        });
++        assert_eq!(stack.overflow_count(q2.pix_owner), 0);
++        assert_eq!(stack.overflow_owners(), 0);
++        assert_eq!(stack.depth(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(stack.top(), Some((q1.pix_owner, "q1-1023")));
++        assert_eq!(host_ends.get(), 0);
++
++        // q2 overflows again and drops before calling EndEvent: drop_owner clears
++        // q2's overflow count cleanly while leaving q1's 1024 scopes untouched.
++        for _ in 0..2 {
++            q2.record_pix_begin(|owner| {
++                let out = stack.begin(owner, "q2-overflow-leaked", on_begin);
++                assert_eq!(out, crate::pix::BeginOutcome::Overflowed);
++                out
++            });
++        }
++        assert_eq!(stack.overflow_count(q2.pix_owner), 2);
++        let mut closed_q2 = usize::MAX;
++        q2.drop_pix_owner(|owner, _| {
++            closed_q2 = stack.drop_owner(owner, on_begin, on_end);
++        });
++        assert_eq!(closed_q2, 0);
++        assert!(!q2.pix_active.load(Ordering::Acquire));
++        assert_eq!(stack.overflow_count(q2.pix_owner), 0);
++        assert_eq!(stack.overflow_owners(), 0);
++        assert_eq!(stack.depth(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(stack.top(), Some((q1.pix_owner, "q1-1023")));
++        assert_eq!(host_ends.get(), 0);
++
++        // Dropping q1 closes all 1024 tracked scopes and balances host begins/ends.
++        let mut closed_q1 = 0;
++        q1.drop_pix_owner(|owner, _| {
++            closed_q1 = stack.drop_owner(owner, on_begin, on_end);
++        });
++        assert_eq!(closed_q1, crate::pix::MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(stack.depth(), 0);
++        assert_eq!(host_begins.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
++        assert_eq!(host_ends.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
++    }
++
++    #[test]
++    fn dropping_pix_active_queue_without_host_never_initializes_d3d12() {
++        let empty: std::sync::OnceLock<Option<crate::host::Host>> = std::sync::OnceLock::new();
++        let desc = QueueDesc {
++            kind: 0,
++            priority: 0,
++            flags: 0,
++            nodes: 0,
++        };
++        let mut q = Queue {
++            object: Object::new(&FUNCTIONS),
++            kind: desc.kind,
++            desc,
++            held: Default::default(),
++            pix_owner: next_pix_owner(),
++            pix_active: AtomicBool::new(true),
++        };
++        q.drop_pix_with_cell(&empty);
++        assert!(empty.get().is_none());
++        assert!(!q.pix_active.load(std::sync::atomic::Ordering::Relaxed));
++        drop(q);
++    }
++
++    #[test]
++    fn held_pix_drains_in_strict_order_behind_fence_waits_and_signals() {
++        use crate::pix::{DecodedMarker, EventKind, MarkerColor};
++
++        let make_fence = |initial: u64| -> This {
++            let mut out: This = std::ptr::null();
++            assert_eq!(
++                crate::fence::create(
++                    std::ptr::null(),
++                    initial,
++                    0,
++                    &crate::fence::FENCE_IIDS[0],
++                    &mut out,
++                ),
++                S_OK
++            );
++            out
++        };
++        let release_com = |obj: This| {
++            let rel: extern "system" fn(This) -> u32 =
++                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
++            rel(obj);
++        };
++
++        let desc = QueueDesc {
++            kind: 0,
++            priority: 0,
++            flags: 0,
++            nodes: 0,
++        };
++        let mut q: This = std::ptr::null();
++        assert_eq!(
++            create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q),
++            S_OK
++        );
++        let gate1 = make_fence(0);
++        let gate2 = make_fence(0);
++        let progress = make_fence(0);
++
++        let mk = |kind: EventKind, name: &str| DecodedMarker {
++            kind,
++            name: name.to_owned(),
++            color: MarkerColor::None,
++            timestamp: 0,
++        };
++
++        // Queue stands at `gate1 == 1`; subsequent PIX ops and signals queue in `held`.
++        assert_eq!(wait(q, gate1, 1), S_OK);
++        apply_pix_marker_with(q, mk(EventKind::BeginEvent, "Frame"), true, |_, _| {
++            panic!("must be held behind gate1");
++        });
++        assert_eq!(signal(q, progress, 10), S_OK);
++        apply_pix_marker_with(q, mk(EventKind::SetMarker, "AfterTen"), true, |_, _| {
++            panic!("must be held behind gate1");
++        });
++        assert_eq!(wait(q, gate2, 2), S_OK);
++        apply_pix_marker_with(q, DecodedMarker::end_event(), true, |_, _| {
++            panic!("must be held behind gate2");
++        });
++        assert_eq!(signal(q, progress, 20), S_OK);
++
++        let mut drained: Vec<(PixOp, u64)> = Vec::new();
++        {
++            let _guard = releasing(Releaser::Fence);
++
++            // While gate1 is still 0, nothing drains.
++            drain_held_with(false, |_, op| {
++                drained.push((op, crate::fence::value(progress)));
++            });
++            assert!(drained.is_empty());
++            assert_eq!(crate::fence::value(progress), 0);
++
++            // Satisfy gate1 -> drains BeginEvent("Frame") (progress==0), Signal(10),
++            // SetMarker("AfterTen") (progress==10), then stops at gate2 == 2.
++            crate::fence::set(gate1, 1);
++            drain_held_with(false, |_, op| {
++                drained.push((op, crate::fence::value(progress)));
++            });
++            assert_eq!(
++                drained,
++                vec![
++                    (PixOp::BeginEvent("Frame".to_owned()), 0),
++                    (PixOp::SetMarker("AfterTen".to_owned()), 10),
++                ]
++            );
++            assert_eq!(crate::fence::value(progress), 10);
++
++            // Satisfy gate2 -> drains EndEvent (progress==10), then Signal(20),
++            // leaving the queue empty and off WAITING.
++            crate::fence::set(gate2, 2);
++            drain_held_with(false, |_, op| {
++                drained.push((op, crate::fence::value(progress)));
++            });
++        }
++
++        assert_eq!(
++            drained,
++            vec![
++                (PixOp::BeginEvent("Frame".to_owned()), 0),
++                (PixOp::SetMarker("AfterTen".to_owned()), 10),
++                (PixOp::EndEvent, 10),
++            ]
++        );
++        assert_eq!(crate::fence::value(progress), 20);
++        assert!(!lock(&WAITING).contains(&(q as usize)));
++
++        release_com(q);
++        release_com(gate1);
++        release_com(gate2);
++        release_com(progress);
++    }
++
+     /// Suspend returns only once what was sent to the card has landed: with
+     /// a flight being landed, it waits for the landing to end.
+     #[test]
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 5c33631..44fd812 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -134,6 +134,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_CAPTURE_WORLD` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | With `LARP_CAPTURE=<folder>` (presented frames saved as PNG files): also saves every 16th frame until the first frame of 500 draws or more, then the 2nd, 6th, 30th and 80th frame after it and every 8th (`LARP_CAPTURE_WORLD_EVERY=<n>`: every nth). |
+ | `LARP_DUMP_TARGETS` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | Diagnostics builds, with `LARP_CAPTURE=<folder>`: dumps the render targets of every frame `LARP_CAPTURE_FRAMES` lists, not only of a frame asked for with the capture key or a file named `now` in the folder. |
+ | `LARP_PIX` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | Loads Microsoft PIX's capture libraries (`WinPixGpuCapturer.dll` and `WinPixTimingCapturer.dll` of the newest version under `%ProgramFiles%\Microsoft PIX`) before the device is made, so PIX can attach to the running process. Compiled pipelines kept on disk are kept apart from those of runs without it. |
++| `LARP_PIX_MARKERS` | `0`, `off`, `false`, `no`, `1`, `on`, `true`, `yes`, `log`, `all` (case and surrounding whitespace ignored; unknown values warn and fall back to default) | auto (forwards when PIX is attached via `LARP_PIX` or PIX launch, off otherwise) | Controls decoding and forwarding of Xbox `SetMarker`/`BeginEvent`/`EndEvent`/`InsertGpuMarker` calls to the host D3D12 list/queue. When unset or empty, `LARP_PIX` (or launching under PIX with `WinPixGpuCapturer.dll` / `WinPixTimingCapturer.dll` attached) forwards markers by default. `1`/`on`/`true`/`yes` forces forwarding without PIX attached (useful for RenderDoc/Nsight or manual profiling), `log` logs marker names via `tracing` without forwarding, `all` both forwards and logs, and `0`/`off`/`false`/`no` disables decoding and forwarding even when PIX is attached. Single-atomic check in release builds when off. |
+ | `LARP_BYTE_VIEWS` | `0` | unset (on where supported) | `0` makes every buffer view by element instead of `ID3D12Device15::TryCreateShaderResourceView` byte-offset views. For bisecting `0x887A0005`. |
+ | `LARP_SHADER_REPLACE` | `<folder>`, `0` | `bin\shader-replace` | Folder of replacement shaders; `0` runs every shader as translated (no folder needed). For bisecting `0x887A0005`. |
+ | `LARP_NVIDIA_SHADOW_REPLACE` | `auto`, `1`/`o3`, `od`, `0` | `auto` | Controls `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) on Windows NVIDIA. `auto` uses `-O3` on Ada/Ampere/Turing (`#1201`) and selects the `nvidia-od` `-Od` sidecar on Blackwell `616.00..620.99` to avoid `ptxas` OOM (`#249`/`#1215`); `1`/`o3` forces `-O3`, `od` forces `-Od`, `0` skips the replacement. |

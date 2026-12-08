@@ -1,0 +1,78 @@
+diff --git a/docs/launchers/3-Play-SeriesS-KBM.bat b/docs/launchers/3-Play-SeriesS-KBM.bat
+index dd54907..c00f38e 100644
+--- a/docs/launchers/3-Play-SeriesS-KBM.bat
++++ b/docs/launchers/3-Play-SeriesS-KBM.bat
+@@ -52,7 +52,7 @@ echo In-game:  F10 = Settings, F9 = Overlay, F7 = 1st-Person, Alt+Enter = Fullsc
+ echo.
+ 
+ pushd "%LARP_ROOT%"
+-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriess-kbm-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-s --execute 2>&1 | Tee-Object -FilePath $log; exit $LASTEXITCODE"
++powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriess-kbm-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-s --execute 2>&1 | Tee-Object -LiteralPath $log; exit $LASTEXITCODE"
+ set "RC=%ERRORLEVEL%"
+ popd
+ if not "%RC%"=="0" pause
+diff --git a/docs/launchers/3-Play-SeriesX-KBM.bat b/docs/launchers/3-Play-SeriesX-KBM.bat
+index af42998..570b3cf 100644
+--- a/docs/launchers/3-Play-SeriesX-KBM.bat
++++ b/docs/launchers/3-Play-SeriesX-KBM.bat
+@@ -52,7 +52,7 @@ echo In-game:  F10 = Settings, F9 = Overlay, F7 = 1st-Person, Alt+Enter = Fullsc
+ echo.
+ 
+ pushd "%LARP_ROOT%"
+-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriesx-kbm-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-x --execute 2>&1 | Tee-Object -FilePath $log; exit $LASTEXITCODE"
++powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriesx-kbm-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-x --execute 2>&1 | Tee-Object -LiteralPath $log; exit $LASTEXITCODE"
+ set "RC=%ERRORLEVEL%"
+ popd
+ if not "%RC%"=="0" pause
+diff --git a/docs/launchers/4-Play-SeriesS-Gamepad-Xbox.bat b/docs/launchers/4-Play-SeriesS-Gamepad-Xbox.bat
+index 2870ff0..76d3a2a 100644
+--- a/docs/launchers/4-Play-SeriesS-Gamepad-Xbox.bat
++++ b/docs/launchers/4-Play-SeriesS-Gamepad-Xbox.bat
+@@ -49,7 +49,7 @@ echo In-game:  F10 = Settings, F9 = Overlay, F7 = 1st-Person, Alt+Enter = Fullsc
+ echo.
+ 
+ pushd "%LARP_ROOT%"
+-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriess-xbox-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-s --execute 2>&1 | Tee-Object -FilePath $log; exit $LASTEXITCODE"
++powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriess-xbox-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-s --execute 2>&1 | Tee-Object -LiteralPath $log; exit $LASTEXITCODE"
+ set "RC=%ERRORLEVEL%"
+ popd
+ if not "%RC%"=="0" pause
+diff --git a/docs/launchers/4-Play-SeriesX-Gamepad-Xbox.bat b/docs/launchers/4-Play-SeriesX-Gamepad-Xbox.bat
+index 58cc032..456ac5e 100644
+--- a/docs/launchers/4-Play-SeriesX-Gamepad-Xbox.bat
++++ b/docs/launchers/4-Play-SeriesX-Gamepad-Xbox.bat
+@@ -49,7 +49,7 @@ echo In-game:  F10 = Settings, F9 = Overlay, F7 = 1st-Person, Alt+Enter = Fullsc
+ echo.
+ 
+ pushd "%LARP_ROOT%"
+-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriesx-xbox-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-x --execute 2>&1 | Tee-Object -FilePath $log; exit $LASTEXITCODE"
++powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriesx-xbox-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-x --execute 2>&1 | Tee-Object -LiteralPath $log; exit $LASTEXITCODE"
+ set "RC=%ERRORLEVEL%"
+ popd
+ if not "%RC%"=="0" pause
+diff --git a/docs/launchers/5-Play-SeriesS-Gamepad-PS.bat b/docs/launchers/5-Play-SeriesS-Gamepad-PS.bat
+index 9438c86..30df460 100644
+--- a/docs/launchers/5-Play-SeriesS-Gamepad-PS.bat
++++ b/docs/launchers/5-Play-SeriesS-Gamepad-PS.bat
+@@ -50,7 +50,7 @@ echo In-game:  F10 = Settings, F9 = Overlay, F7 = 1st-Person, Alt+Enter = Fullsc
+ echo.
+ 
+ pushd "%LARP_ROOT%"
+-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriess-ps-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-s --execute 2>&1 | Tee-Object -FilePath $log; exit $LASTEXITCODE"
++powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriess-ps-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-s --execute 2>&1 | Tee-Object -LiteralPath $log; exit $LASTEXITCODE"
+ set "RC=%ERRORLEVEL%"
+ popd
+ if not "%RC%"=="0" pause
+diff --git a/docs/launchers/5-Play-SeriesX-Gamepad-PS.bat b/docs/launchers/5-Play-SeriesX-Gamepad-PS.bat
+index e0af973..f3b821d 100644
+--- a/docs/launchers/5-Play-SeriesX-Gamepad-PS.bat
++++ b/docs/launchers/5-Play-SeriesX-Gamepad-PS.bat
+@@ -50,7 +50,7 @@ echo In-game:  F10 = Settings, F9 = Overlay, F7 = 1st-Person, Alt+Enter = Fullsc
+ echo.
+ 
+ pushd "%LARP_ROOT%"
+-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriesx-ps-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-x --execute 2>&1 | Tee-Object -FilePath $log; exit $LASTEXITCODE"
++powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-seriesx-ps-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-x --execute 2>&1 | Tee-Object -LiteralPath $log; exit $LASTEXITCODE"
+ set "RC=%ERRORLEVEL%"
+ popd
+ if not "%RC%"=="0" pause

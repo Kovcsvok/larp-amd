@@ -1,0 +1,167 @@
+diff --git a/.github/CODEOWNERS b/.github/CODEOWNERS
+index 9e3c518..5aacea7 100644
+--- a/.github/CODEOWNERS
++++ b/.github/CODEOWNERS
+@@ -1,9 +1,15 @@
+-# Peer-review merge model: any accepted maintainer below can review, approve,
+-# and merge PRs once CI is green (GitHub enforces no self-approval).
+-* @gamingwithhomie @ZerefDragnee1l @vanya890 @ambrosia-works @SteamEngineAmur @ExzoTikStyle @Logan1h @prikhi @erdtreefaithful
++# Peer-review merge model: any maintainer in @larpcity/maintainers can review,
++# approve, and queue PRs once CI is green (GitHub enforces no self-approval).
++* @gamingwithhomie @larpcity/maintainers @ZerefDragnee1l @vanya890 @ambrosia-works @SteamEngineAmur @ExzoTikStyle @Logan1h @prikhi @erdtreefaithful @owsware @aptenstudio @Kal0s-design @kadiratesdev @smacket-dev @MertBak
+ 
+-# Strictly repository-admin only (CI/workflows, dependencies, and PR #376 blob scoping).
++# Strictly repository-admin only (CI/workflows, build scripts, dependencies, and PR #376 blob scoping).
+ /.github/ @gamingwithhomie
+-/Cargo.toml @gamingwithhomie
++**/Cargo.toml @gamingwithhomie
+ /Cargo.lock @gamingwithhomie
++**/build.rs @gamingwithhomie
+ /crates/larp-gpu/src/pipeline/blobs.rs @gamingwithhomie
++
++# Shader & replacement-shader changes (Cache: PARTIAL/FULL) — require admin or shader reviewer sign-off
++# so cache-invalidating PRs are batched into the planned Cache: FULL milestone.
++/crates/larp-shader/ @gamingwithhomie @larpcity/shader-reviewers @vanya890 @owsware @aptenstudio @SteamEngineAmur
++/shaders/ @gamingwithhomie @larpcity/shader-reviewers @vanya890 @owsware @aptenstudio
+diff --git a/.github/PULL_REQUEST_TEMPLATE.md b/.github/PULL_REQUEST_TEMPLATE.md
+index 4753f9a..6a5fdd6 100644
+--- a/.github/PULL_REQUEST_TEMPLATE.md
++++ b/.github/PULL_REQUEST_TEMPLATE.md
+@@ -2,13 +2,18 @@
+ <!-- Briefly explain what this PR fixes or improves and link any related issue(s), e.g. Fixes #123 -->
+ 
+ ## Root Cause / Motivation
+-<!-- For bug fixes: what exact code path or driver behavior caused the bug? -->
++<!-- For bug fixes: what exact code path, D3D12/Vulkan spec rule, or driver behavior caused the bug? -->
+ 
+ ## Shader / Pipeline Cache Impact
+-<!-- Check ONE — this is required for release cache labels -->
+-- [ ] **NONE** — does not modify `crates/larp-shader/`, `shaders/`, or blob keys
++<!-- Check ONE — required for release milestone batching -->
++- [ ] **NONE** — does not modify `crates/larp-shader/`, `shaders/`, or blob keys (eligible for `v1.2.1 (Cache: NONE)`)
+ - [ ] **PARTIAL** — changes specific shaders or replacement shaders only
+-- [ ] **FULL** — changes shader translation or cache layout globally
++- [ ] **FULL** — changes shader translation or cache layout globally (batched into `v1.2.2 (Cache: FULL)`)
++
++## Before / After Evidence (Required for `perf`, `shader`, or `gpu` PRs)
++<!-- Unmeasured perf claims or speculative shader/RT rewrites will be held until evidence is attached -->
++- **Measured impact:** *(e.g., `larp translate --jobs 8` wall time before vs after, DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta)*
++- **Shader / GPU spec check:** *(for `larp-shader/` or `larp-gpu/`: confirm wave32 NVIDIA + wave64 AMD impact, D3D12 Debug Layer / Vulkan validation / DRED status)*
+ 
+ ## Target Track & Risk Scope
+ - [ ] Safe for **Windows NVIDIA [Stable]** (`main`)
+@@ -16,14 +21,16 @@
+ - [ ] Linux / Proton-specific (gated behind `on_wine()` or `linux/` scripts)
+ 
+ ## Testing & Verification
+-<!-- Be honest about what hardware you actually ran this on! -->
++<!-- Be honest about what you actually ran — do not check boxes you deferred to CI -->
++- [ ] New regression / unit test added covering the fixed edge case or invariant
+ - [ ] `cargo test --workspace` passes (`0` failed)
+ - [ ] `cargo check --workspace --features diagnostics` passes
+ - [ ] `cargo build --release -p larp` succeeds
+-- [ ] Tested in-game on hardware: *(list GPU, driver, OS, profile — or state "unit-tested only")*
++- [ ] Tested in-game on hardware: *(list GPU, driver, OS, profile — or explicitly state "unit-tested only")*
+ 
+-## PR Hygiene Checklist
+-- [ ] Focused on **one** clear fix or feature (no unrelated refactors or mega-PR bundles)
++## PR Quality & Hygiene Checklist
++- [ ] Focused on **one** clear fix or feature (no unrelated refactors, mega-PR bundles, or unreviewed AI dumps)
++- [ ] Every changed line reviewed by the author; no duplicate dependencies or broken `locales/*.json`
+ - [ ] No binary files (`.exe`, `.dll`, `.pdb`), copyrighted game assets, dumps, or third-party repack links
+ - [ ] Any `linux/*.sh` / `linux/*.env` edits use pure **LF** line endings
+ - [ ] Preserves native Windows PSO blob scoping in `crates/larp-gpu/src/pipeline/blobs.rs` (PR #376)
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 2eb01c4..88755a5 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -5,6 +5,8 @@ on:
+     branches: [main, amd-test, linux-test]
+   pull_request:
+     branches: [main, amd-test, linux-test]
++  merge_group:
++    branches: [main]
+ 
+ concurrency:
+   group: ci-${{ github.workflow }}-${{ github.ref }}
+@@ -38,6 +40,25 @@ jobs:
+             echo "All linux/ scripts passed LF and bash -n checks."
+           fi
+ 
++      - name: Validate locales JSON files
++        run: |
++          if [ -d locales ]; then
++            python3 -c "
++          import glob, json, sys
++          ok = True
++          for p in sorted(glob.glob('locales/*.json')):
++              try:
++                  with open(p, 'r', encoding='utf-8') as f:
++                      json.load(f)
++              except Exception as e:
++                  print(f'::error file={p}::Invalid JSON: {e}')
++                  ok = False
++          if not ok:
++              sys.exit(1)
++          print('All locales/*.json files are valid JSON.')
++          "
++          fi
++
+       - name: Block committed binaries and archives in PRs
+         if: github.event_name == 'pull_request'
+         run: |
+@@ -59,27 +80,53 @@ jobs:
+       RUST_BACKTRACE: 1
+     steps:
+       - uses: actions/checkout@v4
++        with:
++          fetch-depth: 0
++
++      - name: Detect docs/locales-only PR (fast path)
++        id: filter
++        shell: bash
++        run: |
++          if [ "${{ github.event_name }}" != "pull_request" ]; then
++            echo "code_changed=true" >> "$GITHUB_OUTPUT"
++            exit 0
++          fi
++          BASE="${{ github.event.pull_request.base.sha }}"
++          HEAD="${{ github.event.pull_request.head.sha }}"
++          NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
++          if [ -z "$NON_DOCS" ]; then
++            echo "Docs/locales-only PR detected — skipping full Rust release build."
++            echo "code_changed=false" >> "$GITHUB_OUTPUT"
++          else
++            echo "code_changed=true" >> "$GITHUB_OUTPUT"
++          fi
+ 
+       - name: Install stable Rust toolchain
++        if: steps.filter.outputs.code_changed == 'true'
+         uses: dtolnay/rust-toolchain@stable
+ 
+       - name: Cache Cargo dependencies
++        if: steps.filter.outputs.code_changed == 'true'
+         uses: Swatinem/rust-cache@v2
+ 
+       - name: Run workspace unit tests
++        if: steps.filter.outputs.code_changed == 'true'
+         run: cargo test --workspace
+ 
+       - name: Verify PR #376 Windows PSO blob scoping test
++        if: steps.filter.outputs.code_changed == 'true'
+         run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+ 
+       - name: Check diagnostics feature build
++        if: steps.filter.outputs.code_changed == 'true'
+         run: cargo check --workspace --features diagnostics
+ 
+       - name: Build release binary
++        if: steps.filter.outputs.code_changed == 'true'
+         run: cargo build --release -p larp
+ 
+       - name: Upload PR test binary (7-day artifact)
+-        if: github.event_name == 'pull_request'
++        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true'
+         uses: actions/upload-artifact@v4
+         with:
+           name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}

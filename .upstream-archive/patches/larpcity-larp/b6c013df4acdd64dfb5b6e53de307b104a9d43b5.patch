@@ -1,0 +1,332 @@
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index edd7fbe..0ce8bc5 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -16,7 +16,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
+ use super::{VIEW_TAG, View, view_at};
+ use crate::host::host;
+ 
+-const MADE_STRIPES: usize = 64;
++mod stripes;
++use stripes::Stripes;
+ 
+ #[repr(align(64))]
+ struct MadeStripe(Mutex<()>);
+@@ -79,11 +80,12 @@ pub(crate) struct HostHeap {
+     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
+     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
+     /// The record (view index and generation) each slot was last made from
+-    /// ([`HostHeap::make_from`]). Protected per-slot by `made_locks[index & 63]`
++    /// ([`HostHeap::make_from`]). Protected per slot by the heap's fixed stripe mapping
+     /// so all 8 recording threads do not serialize on one global mutex.
++    stripes: Stripes,
+     made_locks: Box<[MadeStripe]>,
+     made: Box<[std::sync::atomic::AtomicU64]>,
+-    /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
++    /// Per-slot null descriptor kind (protected by the same stripe)
+     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
+     null_kind: Box<[std::sync::atomic::AtomicU8]>,
+     /// The host resource each slot views, held while the slot does: shaders
+@@ -520,6 +522,11 @@ impl HostHeap {
+         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
+         // The dynamic slots that are never handed out.
+         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
++        let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(0);
++        let stripes = Stripes::new(count as usize, mode);
+         let h = HostHeap {
+             heap,
+             cpu,
+@@ -530,7 +537,8 @@ impl HostHeap {
+             dynamic_base,
+             sampler,
+             heap_view: Default::default(),
+-            made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
++            made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
++            stripes,
+             made: (0..count as usize)
+                 .map(|_| std::sync::atomic::AtomicU64::new(0))
+                 .collect(),
+@@ -1189,7 +1197,7 @@ impl HostHeap {
+     /// then: the decision and the null are one step to every making.
+     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
+         use windows::core::Interface;
+-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
++        let _stripe = self.made_locks[self.stripes.at(index)]
+             .0
+             .lock()
+             .unwrap_or_else(|e| e.into_inner());
+@@ -1222,7 +1230,7 @@ impl HostHeap {
+     /// holds over its read of the record and its judgement
+     /// (`super::event_record`).
+     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
+-        let lock = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
++        let lock = &self.made_locks[self.stripes.at(index)].0;
+         let _made = match lock.try_lock() {
+             Ok(made) => made,
+             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+@@ -1680,7 +1688,7 @@ impl HostHeap {
+             }
+             return None;
+         }
+-        let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
++        let stripe = &self.made_locks[self.stripes.at(index)].0;
+         #[cfg(not(feature = "diagnostics"))]
+         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+         // For a draw, the wait is timed only when another thread holds
+@@ -1991,7 +1999,7 @@ impl HostHeap {
+     /// a slot never made or left null.
+     #[cfg(feature = "diagnostics")]
+     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
+-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
++        let _stripe = self.made_locks[self.stripes.at(index)]
+             .0
+             .lock()
+             .unwrap_or_else(|e| e.into_inner());
+@@ -2032,7 +2040,7 @@ impl HostHeap {
+             return (0, 0, 0, 4);
+         }
+         let made = {
+-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
++            let _stripe = self.made_locks[self.stripes.at(index)]
+                 .0
+                 .lock()
+                 .unwrap_or_else(|e| e.into_inner());
+@@ -2083,7 +2091,7 @@ impl HostHeap {
+             );
+         }
+         let made = {
+-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
++            let _stripe = self.made_locks[self.stripes.at(index)]
+                 .0
+                 .lock()
+                 .unwrap_or_else(|e| e.into_inner());
+diff --git a/crates/larp-gpu/src/descriptor/host/stripes.rs b/crates/larp-gpu/src/descriptor/host/stripes.rs
+new file mode 100644
+index 0000000..24dfd5d
+--- /dev/null
++++ b/crates/larp-gpu/src/descriptor/host/stripes.rs
+@@ -0,0 +1,81 @@
++//! LARP_DESCRIPTOR_STRIPES selects the mapping once per heap. The default keeps the
++//! original 64 low-bit locks. Modes 1 and 2 hash the slot into at most 1024 and
++//! 16384 cache-line-sized locks respectively (64 KiB and 1 MiB per large heap).
++
++// Adapted from Darner 710852a (descriptor/host.rs), based on ReVIctory
++// 74ff043. The mapping is fixed for each heap's entire lifetime. Every
++// reader, writer, eviction check and try-lock must choose the same stripe.
++pub(super) struct Stripes {
++    bits: u32,
++    hash: bool,
++}
++impl Stripes {
++    pub(super) fn new(count: usize, mode: u8) -> Self {
++        let cap = match mode {
++            1 => 10,
++            2 => 14,
++            _ => 6,
++        };
++        let bits = count
++            .min(1 << cap)
++            .next_power_of_two()
++            .trailing_zeros()
++            .clamp(6, cap);
++        Self {
++            bits,
++            hash: cap != 6,
++        }
++    }
++    pub(super) fn len(&self) -> usize {
++        1usize << self.bits
++    }
++    #[inline]
++    pub(super) fn at(&self, index: u32) -> usize {
++        if self.hash {
++            (index.wrapping_mul(0x9e37_79b1) >> (32 - self.bits)) as usize
++        } else {
++            index as usize & 63
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn descriptor_stripes_are_bounded_and_spread_regular_strides() {
++        for size in [0, 1, 63, 128, 4096, 1000000, u32::MAX as usize] {
++            for mode in [0, 1, 2] {
++                let map = Stripes::new(size, mode);
++                assert!((64..=16384).contains(&map.len()));
++                for i in 0..10000 {
++                    assert!(map.at(i) < map.len());
++                }
++                if mode == 0 {
++                    assert_eq!(map.at(128), 0);
++                }
++            }
++        }
++        let m = Stripes::new(1 << 20, 2);
++        assert!(
++            (0..256)
++                .map(|i| m.at(i * 64))
++                .collect::<std::collections::HashSet<_>>()
++                .len()
++                > 200
++        );
++    }
++
++    #[test]
++    fn default_and_unknown_modes_keep_the_original_mapping() {
++        for mode in [0, 3, 255] {
++            let m = Stripes::new(1_000_000, mode);
++            assert_eq!(m.len(), 64);
++            for i in [0, 1, 63, 64, 999_999, u32::MAX] {
++                assert_eq!(m.at(i), i as usize & 63);
++            }
++        }
++        assert_eq!(Stripes::new(1_000_000, 1).len(), 1024);
++        assert_eq!(Stripes::new(1_000_000, 2).len(), 16384);
++    }
++}
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 3198060..bafbb1d 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -130,7 +130,8 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_KEPT_MIPS_MB` | `<MiB>` | one twenty-fourth of the card's target, bounded between 128 and 512 MiB | Overrides the ceiling for unused mip textures. `0` disables the cache. The card's budget can still cause earlier eviction. A smaller cache may reread textures when an area is revisited. |
+ | `LARP_FAST_HEAP_TABLES` | `0`/`off` to disable (takes effect on restart) | on | Fast-path `(list.id(), heaps)` cache check in `draw::State::heap_buffers` and `view_shifts`. |
+ | `LARP_OPT_COPY_BATCH` | `0`/`off` to disable (takes effect on restart) | on | Unifies disjoint `pieces_send` + `small_send` + `heapfeed` copies into one `copy_send`, sorts/coalesces contiguous copies, and orders overlapping runs on one `ID3D12GraphicsCommandList7` with a `COPY_DEST` global enhanced barrier. |
+-| `LARP_OPT_VIEW_MIRROR` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `null_for` D3D12 calls via per-slot `null_kind`, shadows `strides` to avoid no-op WC GPU memory flushes, and uses a lock-free `is_buffer` bitset in `HostHeap::note_buffer` (on top of 64-stripe `HostHeap::made`). |
++| `LARP_DESCRIPTOR_STRIPES` | `0`, `1`, `2` (restart required) | `0` | Controls the locks that serialize writes to descriptor slots. Mode `0` and unrecognized values keep 64 locks selected by the low slot bits. Both experimental modes hash the slot and scale the lock count with heap size, starting at 64. Mode `1` caps it at 1,024 locks (64 KiB per heap). Mode `2` caps it at 16,384 (1 MiB). These modes may help when different slots contend for the same lock. Access to the same slot still serializes. See the [contention benchmark](../tools/descriptor_locks.rs). |
++| `LARP_OPT_VIEW_MIRROR` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `null_for` D3D12 calls via per-slot `null_kind`, shadows `strides` to avoid no-op WC GPU memory flushes, and uses a lock-free `is_buffer` bitset in `HostHeap::note_buffer` (on top of the striped `HostHeap::made`). |
+ | `LARP_OPT_LIST_REUSE` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `HostList::clear()` in `HostList::reset()` on already-released lists, guards empty `own_back()`, and batches `SPARE_STATES`/`IDLE` locks in `list::recycle()`. |
+ | `LARP_OPT_RELEASE_HELD` | `0`/`off` to disable (takes effect on restart) | on | Skips contending on `RELEASING` during speculative `queue::release_held` calls (`try_lock` + `RECHECK` handoff), and drops completed release-only COM uploads/shadows on a bounded low-priority `larp-reaper` thread. |
+ | `LARP_AUDIO_LOCK` | `1` to enable, `0`/`off` to disable | off | Locks APU heap pages (XMA input and rings) in the process's working set, up to 1 GiB, so a long session that has paged most of larp's committed memory out does not make a burst of new voices wait on those pages and miss the mixer's deadline. |
+diff --git a/tools/descriptor_locks.rs b/tools/descriptor_locks.rs
+new file mode 100644
+index 0000000..dd668b8
+--- /dev/null
++++ b/tools/descriptor_locks.rs
+@@ -0,0 +1,120 @@
++//! Standalone mapping benchmark. From the repository root run
++//! `rustc --edition 2024 -O tools/descriptor_locks.rs -o descriptor_locks.exe`
++//! and run the executable to print CSV. No GPU or game files are needed.
++//!
++//! Patterns 0 through 4 exercise sequential, random, colliding strides,
++//! shared slots and mixed access. Compare median elapsed_ms and failed
++//! try-lock counts across modes within each pattern. This measures CPU
++//! lock contention only. Two warm-up rounds are excluded from the CSV.
++// Compare the actual Larp 64-stripe map with Darner-derived 1024/16384 caps.
++// Adapted from Darner scripts/rtx3070/descriptor_locks.rs.
++#[allow(dead_code)]
++#[path = "../crates/larp-gpu/src/descriptor/host/stripes.rs"]
++mod plan;
++use std::{
++    hint::black_box,
++    sync::{
++        Barrier, Mutex,
++        atomic::{AtomicU64, Ordering},
++    },
++    time::Instant,
++};
++const T: usize = 8;
++const N: usize = 65536;
++const S: usize = 1 << 20;
++fn key(pattern: usize, t: usize, i: usize) -> usize {
++    let z = (i as u32)
++        .wrapping_mul(0x7feb352d)
++        .wrapping_add((t as u32).wrapping_mul(0x846ca68b));
++    let r = ((z ^ (z >> 16)).wrapping_mul(0x45d9f3b) >> 12) as usize;
++    match pattern {
++        0 => t * 65536 + (i & 1023),
++        1 => r,
++        2 => t * 65536 + ((i & 31) * 8 + t * 64) % 512,
++        3 => i & 7,
++        4 => {
++            if i % 5 == 0 {
++                r
++            } else {
++                t * 65536 + ((i / 64) * 2048 + i % 64) % (65536)
++            }
++        }
++        _ => unreachable!(),
++    }
++}
++fn run(mode: usize, pattern: usize) -> (f64, u64) {
++    let mapping = plan::Stripes::new(S, mode as u8);
++    let pitch = 64 / size_of::<Mutex<()>>();
++    let locks: Vec<_> = (0..mapping.len() * pitch).map(|_| Mutex::new(())).collect();
++    let keys: Vec<_> = (0..S).map(|_| AtomicU64::new(0)).collect();
++    let ready = Barrier::new(T + 1);
++    let start = Barrier::new(T + 1);
++    let end = Barrier::new(T + 1);
++    let (ms, collisions) = std::thread::scope(|scope| {
++        let mut hs = vec![];
++        for t in 0..T {
++            let seq: Vec<_> = (0..N).map(|i| key(pattern, t, i)).collect();
++            let mapping = &mapping;
++            let ready = &ready;
++            let (start, end, locks, keys) = (&start, &end, &locks, &keys);
++            hs.push(scope.spawn(move || {
++                let mut misses = 0u64;
++                ready.wait();
++                start.wait();
++                for k in seq.iter().copied() {
++                    let ix = mapping.at(k as u32);
++                    let m = &locks[ix * pitch];
++                    let _guard = match m.try_lock() {
++                        Ok(g) => g,
++                        Err(_) => {
++                            misses += 1;
++                            m.lock().unwrap()
++                        }
++                    };
++                    let old = keys[k].load(Ordering::Acquire);
++                    let mut x = k as u64;
++                    for _ in 0..16 {
++                        x = x.wrapping_mul(0x2545f4914f6cdd1d).rotate_left(17);
++                    }
++                    black_box(x);
++                    keys[k].store(old + 1, Ordering::Release);
++                }
++                end.wait();
++                misses
++            }));
++        }
++        ready.wait();
++        let now = Instant::now();
++        start.wait();
++        end.wait();
++        let ms = now.elapsed().as_secs_f64() * 1000.;
++        (ms, hs.into_iter().map(|h| h.join().unwrap()).sum::<u64>())
++    });
++    assert_eq!(
++        keys.iter().map(|v| v.load(Ordering::Relaxed)).sum::<u64>(),
++        (N * T) as u64
++    );
++    (ms, collisions)
++}
++fn main() {
++    println!("round,pattern,mode,elapsed_ms,contended,ops");
++    for rep in 0..14 {
++        for i in 0..5 {
++            let p = (i + rep) % 5;
++            let order = [
++                [0, 1, 2],
++                [2, 1, 0],
++                [1, 2, 0],
++                [0, 2, 1],
++                [2, 0, 1],
++                [1, 0, 2],
++            ][rep % 6];
++            for m in order {
++                let (ms, n) = run(m, p);
++                if rep >= 2 {
++                    println!("{},{},{},{:.6},{},{}", rep, p, m, ms, n, N * T);
++                }
++            }
++        }
++    }
++}

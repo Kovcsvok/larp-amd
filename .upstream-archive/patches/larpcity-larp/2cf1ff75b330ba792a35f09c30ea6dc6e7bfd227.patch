@@ -1,0 +1,708 @@
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 6632733..ea7dc33 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -452,10 +452,10 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+     keys
+ }
+ 
+-/// The settings menu's share of a poll (`crate::settings`): the actions
+-/// held on the host's pads and keyboard. While the menu takes the input
+-/// the title gets pads at rest and no keys.
+-fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
++/// Extracts the settings-menu action bitmask, digital gamepad button bitmask
++/// (excluding analog stick/trigger axes), and raw keyboard virtual keys for
++/// a single poll.
++fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
+     use crate::settings as menu;
+     // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
+     // Q and E (the tabs of the new look), Space and F (back to the default:
+@@ -511,13 +511,102 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+             }
+         }
+     }
++    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
++    let pad_buttons = pads.iter().flatten().fold(0u32, |all, p| all | p.buttons);
++    (held, pad_buttons, raw_vks)
++}
++
++/// The settings menu's share of a poll (`crate::settings`): the actions
++/// held on the host's pads and keyboard. While the menu takes the input
++/// the title gets pads at rest and no keys.
++fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
++    use crate::settings as menu;
++    let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
+     let pad_pressed = pads.iter().flatten().any(PadState::pressed);
+     if pad_pressed || !keys.is_empty() {
+         menu::from_pad(pad_pressed && keys.is_empty());
+     }
+-    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+-    let anything = !keys.is_empty() || pad_pressed;
+-    menu::input_with_keys(held, anything, &raw_vks)
++    menu::input_with_state(held, pad_buttons, &raw_vks)
++}
++
++#[cfg(test)]
++#[test]
++fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
++    use crate::settings as menu;
++    use std::time::{Duration, Instant};
++
++    let t0 = Instant::now();
++    let t1 = t0 + Duration::from_millis(20);
++
++    // Analog drift above the old 0.25 PadState::pressed() threshold (and up to
++    // the 0.5 stick-to-direction boundary) must not hold title input after the
++    // digital close button releases, while the held digital close button itself
++    // remains swallowed until release (#1254).
++    let drifting_close = PadState {
++        buttons: B,
++        left_x: 0.35,
++        right_y: -0.35,
++        left_trigger: 0.35,
++        ..Default::default()
++    };
++    assert!(drifting_close.pressed());
++    let pads_closing = [Some(drifting_close), None, None, None];
++    let (held_close, btns_close, vks_close) = menu_poll_state(&pads_closing, &[]);
++    assert_eq!(held_close, menu::BACK);
++    assert_eq!(btns_close, B);
++    let sw = menu::Swallow::start(held_close, btns_close, &vks_close, t0);
++    // Digital close button still held: stays swallowed.
++    assert!(sw.active(held_close, btns_close, &vks_close, t1));
++
++    // Release B while keeping analog drift above 0.25: PadState::pressed() is
++    // still true, but menu_poll_state emits no action or digital button, so
++    // swallow ends immediately.
++    let drifting_idle = PadState {
++        buttons: 0,
++        ..drifting_close
++    };
++    assert!(drifting_idle.pressed());
++    let (held_drift, btns_drift, vks_drift) = menu_poll_state(&[Some(drifting_idle), None, None, None], &[]);
++    assert_eq!((held_drift, btns_drift), (0, 0));
++    assert!(!sw.active(held_drift, btns_drift, &vks_drift, t1));
++
++    // Exact 0.5 boundary still emits no direction; above 0.5 maps to RIGHT
++    // without setting pad_buttons, and does not keep a B-close swallow active.
++    let at_half = PadState { left_x: 0.5, ..Default::default() };
++    assert!(at_half.pressed());
++    assert_eq!(menu_poll_state(&[Some(at_half), None, None, None], &[]).0, 0);
++
++    let past_half = PadState { left_x: 0.55, ..Default::default() };
++    let (held_past, btns_past, vks_past) = menu_poll_state(&[Some(past_half), None, None, None], &[]);
++    assert_eq!((held_past, btns_past), (menu::RIGHT, 0));
++    assert!(!sw.active(held_past, btns_past, &vks_past, t1));
++
++    // Even if the stick was deflected past 0.5 at the moment of close, the
++    // swallow still clears cleanly at SWALLOW_MAX.
++    let held_past_close = PadState { buttons: B, left_x: 0.55, ..Default::default() };
++    let (h, b, v) = menu_poll_state(&[Some(held_past_close), None, None, None], &[]);
++    assert_eq!((h, b), (menu::BACK | menu::RIGHT, B));
++    let sw_deflected = menu::Swallow::start(h, b, &v, t0);
++    assert!(sw_deflected.active(held_past, btns_past, &vks_past, t1));
++    assert!(!sw_deflected.active(held_past, btns_past, &vks_past, t0 + menu::SWALLOW_MAX));
++
++    // Controller close chord (View+Menu) with analog drift stays swallowed
++    // across a slow (~1 s) hold while either chord button is held, then
++    // releases despite ongoing drift (or at SWALLOW_MAX if held past the cap).
++    let chord_close = PadState { buttons: VIEW | MENU, left_x: 0.35, ..Default::default() };
++    let (ch, cb, cv) = menu_poll_state(&[Some(chord_close), None, None, None], &[]);
++    assert_eq!((ch, cb), (menu::TOGGLE, VIEW | MENU));
++    let sw_chord = menu::Swallow::start(ch, cb, &cv, t0);
++    let at_1s = t0 + Duration::from_secs(1);
++    assert!(sw_chord.active(ch, cb, &cv, at_1s));
++    let view_only = PadState { buttons: VIEW, left_x: 0.35, ..Default::default() };
++    let (vh, vb, vv) = menu_poll_state(&[Some(view_only), None, None, None], &[]);
++    assert!(sw_chord.active(vh, vb, &vv, at_1s));
++    let menu_only = PadState { buttons: MENU, left_x: 0.35, ..Default::default() };
++    let (mh, mb, mv) = menu_poll_state(&[Some(menu_only), None, None, None], &[]);
++    assert!(sw_chord.active(mh, mb, &mv, at_1s));
++    assert!(!sw_chord.active(held_drift, btns_drift, &vks_drift, at_1s + Duration::from_millis(50)));
++    assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
+ }
+ 
+ #[repr(C)]
+diff --git a/crates/larp-hle/src/modules/gameinput/mouse.rs b/crates/larp-hle/src/modules/gameinput/mouse.rs
+index e330aea..c16f792 100644
+--- a/crates/larp-hle/src/modules/gameinput/mouse.rs
++++ b/crates/larp-hle/src/modules/gameinput/mouse.rs
+@@ -139,6 +139,13 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as
+ static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
+ /// The capture was let go because the world map opened; taken back when it closes.
+ static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
++/// Capture handoff across the F10 settings menu open/close lifecycle (matching
++/// `MAP_RELEASED`): 0 = idle, 1 = F10 released capture before the 8 ms poll
++/// thread opened the menu, 2 = menu observed open (re-capture once it closes).
++const MENU_CAP_IDLE: u8 = 0;
++const MENU_CAP_F10_PENDING: u8 = 1;
++const MENU_CAP_OPEN: u8 = 2;
++static MENU_CAPTURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(MENU_CAP_IDLE);
+ /// True while the player holds `right_stick_mouse` (default Alt) under
+ /// `LARP_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
+ static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+@@ -2143,6 +2150,15 @@ pub fn handle_window_message(
+     } else {
+         crate::mapmouse::is_map_active()
+     };
++    let menu_open = crate::settings::is_open();
++    if menu_open {
++        if CAPTURED.load(Ordering::Relaxed) {
++            set_capture(hwnd, false);
++            MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
++        } else if MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_F10_PENDING {
++            MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
++        }
++    }
+     if on_map {
+         let route = map_route(crate::mapmouse::wheel_only(), message);
+         if route.let_go && CAPTURED.load(Ordering::Relaxed) {
+@@ -2153,11 +2169,13 @@ pub fn handle_window_message(
+             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+             return false;
+         }
+-    } else if MAP_RELEASED.load(Ordering::Relaxed)
++    } else if (MAP_RELEASED.load(Ordering::Relaxed)
++        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
+         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+-        && !crate::settings::is_open()
++        && !menu_open
+     {
+         MAP_RELEASED.store(false, Ordering::Relaxed);
++        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+         set_capture(hwnd, true);
+     }
+ 
+@@ -2170,6 +2188,7 @@ pub fn handle_window_message(
+         }
+         wm::WM_KILLFOCUS => {
+             MAP_RELEASED.store(false, Ordering::Relaxed);
++            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+             crate::mapmouse::on_focus_lost();
+             set_capture(hwnd, false);
+             false
+@@ -2177,6 +2196,7 @@ pub fn handle_window_message(
+         wm::WM_ACTIVATE => {
+             if (wparam & 0xFFFF) == 0 {
+                 MAP_RELEASED.store(false, Ordering::Relaxed);
++                MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                 crate::mapmouse::on_focus_lost();
+                 set_capture(hwnd, false);
+             } else if CAPTURED.load(Ordering::Relaxed) {
+@@ -2185,10 +2205,11 @@ pub fn handle_window_message(
+             false
+         }
+         wm::WM_LBUTTONDOWN => {
+-            if crate::settings::is_open() || REBIND_CAPTURING.load(Ordering::Relaxed) {
++            if menu_open || REBIND_CAPTURING.load(Ordering::Relaxed) {
+                 return false;
+             }
+             if !CAPTURED.load(Ordering::Relaxed) && super::maps_keys() {
++                MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                 set_capture(hwnd, true);
+                 return true;
+             }
+@@ -2258,15 +2279,27 @@ pub fn handle_window_message(
+             }
+             false
+         }
++        wm::WM_SYSKEYDOWN => {
++            // On Windows, F10 delivers WM_SYSKEYDOWN rather than WM_KEYDOWN.
++            // Release capture when opening the menu and mark it to re-capture on close.
++            if wparam == 0x79 /* VK_F10 */ && CAPTURED.load(Ordering::Relaxed) && !menu_open {
++                set_capture(hwnd, false);
++                MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
++            }
++            false
++        }
+         wm::WM_KEYDOWN => {
+-            // F10 releases mouse capture cleanly; F5 toggles force on-foot mode,
++            // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
+             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
+             // and '[' / ']' adjust look sensitivity live.
+             let is_repeat = (lparam & (1 << 30)) != 0;
+             if wparam == 0x79 /* VK_F10 */ {
+-                set_capture(hwnd, false);
++                if CAPTURED.load(Ordering::Relaxed) && !menu_open {
++                    set_capture(hwnd, false);
++                    MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
++                }
+             } else if !is_repeat
+-                && !crate::settings::is_open()
++                && !menu_open
+                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
+             {
+                 if wparam == 0x74 /* VK_F5 */ {
+@@ -2274,6 +2307,7 @@ pub fn handle_window_message(
+                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
+                     return true;
+                 } else if wparam == 0x75 /* VK_F6 */ {
++                    MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                     let next = !CAPTURED.load(Ordering::Relaxed);
+                     set_capture(hwnd, next);
+                     return true;
+@@ -3423,6 +3457,7 @@ mod tests {
+         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
+         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
+     }
++
+     #[test]
+     fn modern_default_binds_no_flight_or_drag_keys() {
+         let b = build_bindings(&HashMap::new());
+@@ -3643,4 +3678,91 @@ mod tests {
+         assert_eq!(eval_buttons(&d, &[], MB_X2, false, false, true), RIGHT_SHOULDER);
+     }
+ 
++    #[cfg(windows)]
++    #[test]
++    fn syskeydown_f10_releases_mouse_capture_without_releasing_on_other_syskeys() {
++        use std::sync::Mutex;
++        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
++
++        static CAPTURE_TEST_LOCK: Mutex<()> = Mutex::new(());
++        let _guard = CAPTURE_TEST_LOCK
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++
++        struct Reset {
++            captured: bool,
++            registered: bool,
++            menu_open: bool,
++            menu_capture: u8,
++        }
++        impl Drop for Reset {
++            fn drop(&mut self) {
++                CAPTURED.store(self.captured, Ordering::Relaxed);
++                REGISTERED.store(self.registered, Ordering::Relaxed);
++                crate::settings::set_menu_open_for_test(self.menu_open);
++                MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
++                MOUSE_BUTTONS.store(0, Ordering::Relaxed);
++                RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
++            }
++        }
++        let _reset = Reset {
++            captured: CAPTURED.load(Ordering::Relaxed),
++            registered: REGISTERED.load(Ordering::Relaxed),
++            menu_open: crate::settings::is_open(),
++            menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
++        };
++
++        // Mark Raw Input already registered so handle_window_message exercises
++        // the WM_SYSKEYDOWN / WM_KEYDOWN / re-capture lifecycle with a null HWND.
++        REGISTERED.store(true, Ordering::Relaxed);
++        crate::settings::set_menu_open_for_test(false);
++        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
++        CAPTURED.store(true, Ordering::Relaxed);
++        let hwnd = std::ptr::null_mut();
++
++        // Non-F10 system key (VK_MENU / Alt) must leave capture intact.
++        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x12, 0));
++        assert!(mouse_captured());
++        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
++
++        // Windows delivers F10 via WM_SYSKEYDOWN: releases capture and arms handoff.
++        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
++        assert!(!mouse_captured());
++        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
++
++        // Mouse motion before the 8 ms poll thread opens the menu must not re-capture early.
++        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
++        assert!(!mouse_captured());
++
++        // Once the menu opens, the handoff promotes to MENU_CAP_OPEN while staying released.
++        crate::settings::set_menu_open_for_test(true);
++        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
++        assert!(!mouse_captured());
++        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
++
++        // Closing the menu by any route restores mouse capture on the next mouse event.
++        crate::settings::set_menu_open_for_test(false);
++        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
++        assert!(mouse_captured());
++        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
++
++        // If capture was already off before F10 (e.g. F6), opening/closing does not hijack it.
++        CAPTURED.store(false, Ordering::Relaxed);
++        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x79, 0));
++        crate::settings::set_menu_open_for_test(true);
++        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
++        crate::settings::set_menu_open_for_test(false);
++        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
++        assert!(!mouse_captured());
++
++        // Losing focus while the menu is open cancels pending re-capture.
++        CAPTURED.store(true, Ordering::Relaxed);
++        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
++        crate::settings::set_menu_open_for_test(true);
++        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
++        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
++        crate::settings::set_menu_open_for_test(false);
++        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
++        assert!(!mouse_captured());
++    }
+ }
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index a689f42..02cf92a 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -32,9 +32,11 @@ use larp_game::hooks::SettingsManager;
+ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+ 
+ pub use menu::{
+-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad, input,
+-    input_with_keys, is_open,
++    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
++    input_with_state, is_open,
+ };
++#[cfg(test)]
++pub(crate) use menu::{SWALLOW_MAX, Swallow};
+ 
+ /// An option's value: one of its choices, or `None`, the title's own (the
+ /// layer's, for one of the layer's options).
+@@ -168,6 +170,11 @@ pub(super) fn set_menu_open(open: bool) {
+     MENU_OPEN.store(open, Ordering::Relaxed);
+ }
+ 
++#[cfg(test)]
++pub(crate) fn set_menu_open_for_test(open: bool) {
++    set_menu_open(open);
++}
++
+ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
+     STATE.lock().unwrap_or_else(|e| e.into_inner())
+ }
+diff --git a/crates/larp-hle/src/settings/menu.rs b/crates/larp-hle/src/settings/menu.rs
+index 4e41c3f..5c57d3c 100644
+--- a/crates/larp-hle/src/settings/menu.rs
++++ b/crates/larp-hle/src/settings/menu.rs
+@@ -42,6 +42,47 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
+ /// A direction held repeats after this, then this often.
+ const REPEAT_AFTER: Duration = Duration::from_millis(350);
+ const REPEAT_EVERY: Duration = Duration::from_millis(90);
++/// Upper bound on post-close / post-rebind input swallowing: long enough for
++/// a slow controller close chord (e.g. holding View+Menu for ~1 s so View does
++/// not leak into the title and open the map), yet short enough that a genuinely
++/// stuck key or button cannot permanently lock out input devices (#1254).
++pub(crate) const SWALLOW_MAX: Duration = Duration::from_secs(2);
++
++/// Tracks every digital input held when closing the F10 menu (or finishing a
++/// key rebind) so held keys/buttons are swallowed until released or
++/// [`SWALLOW_MAX`] elapses. Analog stick/trigger drift or unrelated inputs
++/// pressed after close cannot hold input blocked (#1254).
++#[derive(Clone, Debug)]
++pub(crate) struct Swallow {
++    actions: u32,
++    pad_buttons: u32,
++    vks: Vec<u8>,
++    deadline: Instant,
++}
++
++impl Swallow {
++    pub(crate) fn start(actions: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> Self {
++        Self {
++            actions,
++            pad_buttons,
++            vks: raw_vks.to_vec(),
++            deadline: now + SWALLOW_MAX,
++        }
++    }
++
++    fn any_held(&self, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
++        (held & self.actions) != 0
++            || (pad_buttons & self.pad_buttons) != 0
++            || self.vks.iter().any(|vk| raw_vks.contains(vk))
++    }
++
++    pub(crate) fn active(&self, held: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> bool {
++        if now >= self.deadline {
++            return false;
++        }
++        self.any_held(held, pad_buttons, raw_vks)
++    }
++}
+ 
+ const COLUMNS: u16 = 76;
+ /// Options shown at once; the list scrolls past them.
+@@ -114,18 +155,22 @@ pub(super) struct Menu {
+     edit: Option<usize>,
+     /// While waiting for the user to press a key to rebind.
+     rebind: Option<Rebind>,
+-    /// Ignore navigation keys until all keys are released after a rebind finishes.
+-    rebind_swallow: bool,
+-    /// After the import's file dialog closed: the menu and the title get no
+-    /// input until every key has been up this long (the dialog's Enter / Esc
+-    /// may still be down, or its focus not yet back).
+-    dialog_release: Option<Instant>,
++    /// Ignore navigation keys until the bound key is released after a rebind finishes.
++    rebind_swallow: Option<Swallow>,
++    /// After the import's file dialog closed: `(started, until)` — the menu and
++    /// title get no input until every key has been up for `DIALOG_RELEASE`,
++    /// bounded by `started + SWALLOW_MAX` so a stuck key cannot wedge input.
++    dialog_release: Option<(Instant, Instant)>,
+     /// What was held at the last poll.
+     held: u32,
++    /// Digital gamepad button bitmask from the current poll (for targeted close swallow).
++    last_pad_buttons: u32,
++    /// Raw keyboard virtual keys from the current poll (for targeted close swallow).
++    last_vks: Vec<u8>,
+     /// The direction repeating and when it repeats next.
+     repeat: Option<(u32, Instant)>,
+-    /// Closed, and the title gets nothing until all is let go.
+-    swallow: bool,
++    /// Closed, and the title ignores everything held at close until released (bounded by `SWALLOW_MAX`).
++    swallow: Option<Swallow>,
+     /// A line for the next panel (a confirmation or refused change).
+     pub(super) note: Option<String>,
+     /// The menu's own file (style, console, see-through and the start
+@@ -280,27 +325,57 @@ fn release_step(until: Instant, now: Instant, anything: bool) -> Option<Instant>
+     }
+ }
+ 
+-/// Legacy signature kept for callers/tests without raw key list.
+-#[allow(dead_code)]
+-pub fn input(held: u32, anything: bool) -> bool {
+-    input_with_keys(held, anything, &[])
++/// Bounded variant of [`release_step`]: caps the post-dialog wait at
++/// `started + SWALLOW_MAX` so a stuck key cannot wedge input indefinitely.
++fn release_step_bounded(started: Instant, until: Instant, now: Instant, anything: bool) -> Option<Instant> {
++    let cap = started + SWALLOW_MAX;
++    if now >= cap {
++        return None;
++    }
++    release_step(until.min(cap), now, anything).map(|next| next.min(cap))
++}
++
++/// Advances the post-close swallow state when the menu is closed.
++/// Returns `(block_title, expired_while_held)` and clears `swallow` once
++/// released or past [`SWALLOW_MAX`].
++fn post_close_step(
++    swallow: &mut Option<Swallow>,
++    held: u32,
++    pad_buttons: u32,
++    raw_vks: &[u8],
++    now: Instant,
++) -> (bool, bool) {
++    let Some(sw) = swallow.as_ref() else {
++        return (false, false);
++    };
++    if sw.active(held, pad_buttons, raw_vks, now) {
++        return (true, false);
++    }
++    let expired_while_held = sw.any_held(held, pad_buttons, raw_vks);
++    *swallow = None;
++    (false, expired_while_held)
+ }
+ 
+-/// The menu's share of a poll of the input: `held` actions, `anything` pressed,
+-/// and `raw_vks` (currently held keyboard virtual keys for live key rebinding).
++/// The menu's share of a poll of the input: `held` menu actions, `pad_buttons`
++/// (OR of digital button bitmasks across connected pads, excluding analog
++/// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
+ /// Returns true if the title is to get no input from this poll.
+-pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
++pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+     let mut guard = state();
+     let Some(s) = guard.as_mut() else {
+         return false;
+     };
++    let now = Instant::now();
++    s.menu.last_pad_buttons = pad_buttons;
++    s.menu.last_vks.clear();
++    s.menu.last_vks.extend_from_slice(raw_vks);
+     // The settings import's file dialog ran on a thread of its own: take its
+     // result, and give the title and the menu nothing while it is open.
+     if let Some(result) = share::take_picked() {
+         let note = share::finish_pick(s, result);
+         s.menu.note = Some(note);
+         s.menu.held = held;
+-        s.menu.dialog_release = Some(Instant::now() + DIALOG_RELEASE);
++        s.menu.dialog_release = Some((now, now + DIALOG_RELEASE));
+         if s.menu.open {
+             show(s);
+         }
+@@ -310,8 +385,9 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+         s.menu.held = held;
+         return true;
+     }
+-    if let Some(until) = s.menu.dialog_release {
+-        s.menu.dialog_release = release_step(until, Instant::now(), anything);
++    if let Some((started, until)) = s.menu.dialog_release {
++        let dialog_held = held != 0 || pad_buttons != 0 || !raw_vks.is_empty();
++        s.menu.dialog_release = release_step_bounded(started, until, now, dialog_held).map(|next| (started, next));
+         // Whatever was down at the end counts as released: nothing fires from it.
+         s.menu.held = if s.menu.dialog_release.is_some() { held } else { 0 };
+         return true;
+@@ -344,7 +420,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+         if let Some(vk) = key_vk {
+             s.menu.rebind = None;
+             mouse::set_capturing_rebind(false);
+-            s.menu.rebind_swallow = true;
++            s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
+             s.menu.held = held;
+             let meta = mouse::CONTROLS[rb.control_idx];
+             if vk == 0x1B {
+@@ -390,14 +466,16 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+         return true;
+     }
+ 
+-    if s.menu.open && s.menu.rebind_swallow {
+-        if !anything {
+-            s.menu.rebind_swallow = false;
+-            s.menu.held = 0;
++    if s.menu.open
++        && let Some(ref sw) = s.menu.rebind_swallow
++    {
++        if !sw.active(held, pad_buttons, raw_vks, now) {
++            s.menu.rebind_swallow = None;
++            s.menu.held = held;
+         } else {
+             s.menu.held = held;
++            return true;
+         }
+-        return true;
+     }
+ 
+     let pressed = held & !s.menu.held;
+@@ -417,19 +495,24 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+         } else {
+             s.menu.open = true;
+             super::set_menu_open(true);
+-            s.menu.swallow = false;
++            s.menu.swallow = None;
+             show(s);
+         }
+         return true;
+     }
+     if !s.menu.open {
+-        if s.menu.swallow && anything {
+-            return true;
++        let snapshot = s.menu.swallow.as_ref().map(|sw| (sw.actions, sw.pad_buttons));
++        let (block, expired_while_held) = post_close_step(&mut s.menu.swallow, held, pad_buttons, raw_vks, now);
++        if expired_while_held && let Some((actions, sw_pad)) = snapshot {
++            tracing::warn!(
++                actions = held & actions,
++                pad_buttons = pad_buttons & sw_pad,
++                "settings menu: post-close input swallow expired after {} ms with closing input still held",
++                SWALLOW_MAX.as_millis()
++            );
+         }
+-        s.menu.swallow = false;
+-        return false;
++        return block;
+     }
+-    let now = Instant::now();
+     let mut act = pressed;
+     match s.menu.repeat {
+         _ if pressed & DIRECTIONS != 0 => {
+@@ -458,12 +541,17 @@ pub(super) fn close(s: &mut State) {
+     super::set_menu_open(false);
+     s.menu.edit = None;
+     s.menu.rebind = None;
+-    s.menu.rebind_swallow = false;
++    s.menu.rebind_swallow = None;
+     s.menu.dialog_release = None;
+     mouse::set_capturing_rebind(false);
+     s.menu.repeat = None;
+     s.menu.note = None;
+-    s.menu.swallow = true;
++    s.menu.swallow = Some(Swallow::start(
++        s.menu.held,
++        s.menu.last_pad_buttons,
++        &s.menu.last_vks,
++        Instant::now(),
++    ));
+     overlay::hide();
+ }
+ 
+@@ -1326,5 +1414,91 @@ mod release_tests {
+         assert_eq!(release_step(until, t0 + Duration::from_millis(10), false), Some(until));
+         // Up for the whole time: over.
+         assert_eq!(release_step(until, until, false), None);
++        // Bounded variant stops extending once SWALLOW_MAX elapses even if a key stays stuck.
++        assert_eq!(
++            release_step_bounded(t0, until, t0 + SWALLOW_MAX - Duration::from_millis(50), true),
++            Some(t0 + SWALLOW_MAX)
++        );
++        assert_eq!(release_step_bounded(t0, until, t0 + SWALLOW_MAX, true), None);
++    }
++}
++
++#[cfg(test)]
++mod swallow_tests {
++    use super::*;
++
++    #[test]
++    fn post_close_step_clears_swallow_on_release_and_reports_expiry_when_stuck() {
++        let t0 = Instant::now();
++        let mut sw = Some(Swallow::start(TOGGLE, 0x3, &[0x79], t0));
++        // Held immediately after close: blocks title and keeps swallow armed.
++        assert_eq!(post_close_step(&mut sw, TOGGLE, 0x3, &[0x79], t0 + Duration::from_millis(50)), (true, false));
++        assert!(sw.is_some());
++        // Released cleanly: unblocks title, clears swallow, no expiry warning.
++        assert_eq!(post_close_step(&mut sw, 0, 0, &[], t0 + Duration::from_millis(80)), (false, false));
++        assert!(sw.is_none());
++        // Subsequent polls with no swallow stay unblocked.
++        assert_eq!(post_close_step(&mut sw, 0, 0, &[b'W'], t0 + Duration::from_millis(100)), (false, false));
++
++        // Stuck key hitting SWALLOW_MAX: unblocks title, clears swallow, signals expiry.
++        let mut stuck = Some(Swallow::start(TOGGLE, 0, &[0x79], t0));
++        assert_eq!(post_close_step(&mut stuck, TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX), (false, true));
++        assert!(stuck.is_none());
++    }
++
++    #[test]
++    fn closing_swallow_ignores_unrelated_keys_and_analog_drift() {
++        let t0 = Instant::now();
++        let t1 = t0 + Duration::from_millis(20);
++        // Closed via Esc (0x1B) or gamepad B (bit 0x8):
++        let sw = Swallow::start(BACK, 0x8, &[0x1B], t0);
++        assert!(sw.active(BACK, 0x8, &[0x1B], t1));
++        assert!(sw.active(0, 0x8, &[], t1));
++        assert!(sw.active(0, 0, &[0x1B], t1));
++        // Once closing inputs are released, unrelated movement keys, other
++        // buttons, or analog stick drift (which does not set pad_buttons)
++        // must not keep input blocked (#1254).
++        assert!(!sw.active(0, 0, &[b'W'], t1));
++        assert!(!sw.active(0, 0x4, &[], t1));
++        assert!(!sw.active(0, 0, &[], t1));
++    }
++
++    #[test]
++    fn closing_swallow_holds_controller_chord_until_both_buttons_release() {
++        const VIEW: u32 = 0x2;
++        const MENU: u32 = 0x1;
++        let t0 = Instant::now();
++        let t1 = t0 + Duration::from_millis(20);
++        let sw = Swallow::start(TOGGLE, VIEW | MENU, &[], t0);
++        // Releasing View while Menu is still held keeps swallowing Menu so Pause does not leak.
++        assert!(sw.active(0, MENU, &[], t1));
++        // Once both buttons release, input resumes immediately.
++        assert!(!sw.active(0, 0, &[], t1));
++    }
++
++    #[test]
++    fn closing_swallow_keeps_slow_one_second_chord_swallowed_until_release_or_cap() {
++        const VIEW: u32 = 0x2;
++        const MENU: u32 = 0x1;
++        let t0 = Instant::now();
++        let sw = Swallow::start(TOGGLE, VIEW | MENU, &[], t0);
++        let at_1s = t0 + Duration::from_secs(1);
++        // Holding View+Menu for ~1 s (or releasing Menu first while View is
++        // still held) must remain swallowed so View does not leak and open the
++        // world map right after closing F10.
++        assert!(sw.active(TOGGLE, VIEW | MENU, &[], at_1s));
++        assert!(sw.active(0, VIEW, &[], at_1s));
++        // Releasing the chord resumes title input immediately.
++        assert!(!sw.active(0, 0, &[], at_1s + Duration::from_millis(50)));
++        // If the chord stays held through the 2 s safety cap, input resumes at the cap.
++        assert!(!sw.active(TOGGLE, VIEW | MENU, &[], t0 + SWALLOW_MAX));
++    }
++
++    #[test]
++    fn closing_swallow_expires_at_deadline_even_if_key_stays_stuck() {
++        let t0 = Instant::now();
++        let sw = Swallow::start(TOGGLE, 0, &[0x79], t0);
++        assert!(sw.active(TOGGLE, 0, &[0x79], t0 + Duration::from_secs(1)));
++        assert!(!sw.active(TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX));
+     }
+ }

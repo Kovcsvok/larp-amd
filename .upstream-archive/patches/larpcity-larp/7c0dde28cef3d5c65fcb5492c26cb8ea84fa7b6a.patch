@@ -1,0 +1,532 @@
+diff --git a/crates/larp-gpu/src/cardzones.rs b/crates/larp-gpu/src/cardzones.rs
+index 9221835..17742e7 100644
+--- a/crates/larp-gpu/src/cardzones.rs
++++ b/crates/larp-gpu/src/cardzones.rs
+@@ -38,9 +38,18 @@
+ //! ([`layers_sent`]), whose landing lands them in the order the queues ran
+ //! them ([`layers_landed`]). The time between two lists' zones on a queue
+ //! is the card idle, or lists that take no timestamps: the copy queue's
+-//! (below), those of the layer's that are no flight's (the relay's fetch of card
+-//! copies' pieces, frame generation's), and every list of a submission
+-//! that was waited for at once, which lands nothing.
++//! (below), the relay's fetch of card copies' pieces, which is no flight's,
++//! and every list of a submission that was waited for at once, which lands
++//! nothing.
++//!
++//! Frame generation's lists are no flight's either: with the sums on they
++//! keep their marks themselves ([`OwnerLanded`]), and their owner lands each
++//! once its fence says the list has run, when it next looks: at the title's
++//! next present, before the next list it records, where its pacer wakes,
++//! and when frame generation goes off. That is later than the flights
++//! around it land, so a list that ran right before a report is summed in
++//! the next one, and its time is in the time between lists of the first as
++//! well: at most the lists of one of the title's frames.
+ //!
+ //! The copy queue's lists take none. Its timestamps are a query heap of
+ //! their own kind, and under vkd3d-proton the copy queue is the card's
+@@ -420,7 +429,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
+     layer.zones.reset();
+     (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
+     layer.sent = Sending::default();
+-    marked(list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
++    marked(list, &layer.zones, key(name), None, Cow::Borrowed(name));
+     LAYERS.with(|l| l.borrow_mut().push(layer));
+ }
+ 
+@@ -445,6 +454,103 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
+     });
+ }
+ 
++/// What a mark of the layer's own work under `name` is told from the one
++/// before it by ([`OnList::key`]).
++fn key(name: &'static str) -> u64 {
++    name.as_ptr() as u64 | 1
++}
++
++/// Marks a list its owner lands keeps ([`OwnerLanded`]): frame generation's
++/// take two.
++const OWNER_LANDED_MARKS: usize = 2;
++
++/// The marks of a list of the layer's own that is no flight's (frame
++/// generation's, `crate::dlssfg`): its owner sends it to the graphics
++/// queue itself, and lands it once it knows the list has run. With the
++/// sums on only; nothing otherwise.
++#[derive(Default)]
++pub(crate) struct OwnerLanded {
++    zones: OnList,
++    /// How the list was sent, a submission of its own.
++    sent: Sending,
++}
++
++impl OwnerLanded {
++    /// At the start of `list`, open: its first timestamp, under `name`.
++    /// The marks of a run before it that did not land ([`Self::landed`])
++    /// are dropped.
++    pub(crate) fn begin(&mut self, list: &ID3D12GraphicsCommandList, name: &'static str) {
++        if !times() {
++            return;
++        }
++        self.zones.reset();
++        {
++            let mut m = self.zones.marks();
++            if m.stamps.is_none() {
++                // Its marks, the close's, and a measured read-back's.
++                m.stamps = stamps(OWNER_LANDED_MARKS as u32 + 2);
++            }
++            if m.stamps.is_none() {
++                return;
++            }
++        }
++        marked(list, &self.zones, key(name), None, Cow::Borrowed(name));
++    }
++
++    /// Before work of another kind is recorded into `list`: a mark under
++    /// `name`, if the last one was under another. Nothing if [`Self::begin`]
++    /// took no timestamp; a mark past [`OWNER_LANDED_MARKS`] is not taken
++    /// but counted ([`FULL`]).
++    pub(crate) fn mark(&self, list: &ID3D12GraphicsCommandList, name: &'static str) {
++        if !times() {
++            return;
++        }
++        let key = key(name);
++        if self.zones.key.load(Ordering::Relaxed) == key {
++            return;
++        }
++        let taken = self.zones.marks().marks.len();
++        if taken == 0 {
++            return;
++        }
++        if taken == OWNER_LANDED_MARKS {
++            FULL.fetch_add(1, Ordering::Relaxed);
++            return;
++        }
++        marked(list, &self.zones, key, None, Cow::Borrowed(name));
++    }
++
++    /// Before `list` is closed and sent to the graphics queue, behind
++    /// everything recorded into it: [`close`] for it, and how it is sent.
++    pub(crate) fn close(&mut self, host: &crate::host::Host, list: &ID3D12GraphicsCommandList) {
++        if !times() {
++            return;
++        }
++        close_on(list, &self.zones);
++        if self.zones.marks().closed != 0 {
++            self.sent = Sending::now(host, crate::queues::GRAPHICS);
++        }
++    }
++
++    /// The list was closed and not sent after all: nothing of it lands.
++    pub(crate) fn not_sent(&mut self) {
++        if times() {
++            self.zones.reset();
++        }
++    }
++
++    /// The card has run the list, which the caller knows by the fence it
++    /// signalled behind it: [`landed`] for it, once for each run. Lists of
++    /// one owner land in the order they ran.
++    pub(crate) fn landed(&mut self) {
++        if !times() {
++            return;
++        }
++        landed_on(crate::queues::GRAPHICS, &self.zones, self.sent);
++        self.zones.reset();
++    }
++}
++
+ /// A wait a host queue was told to make before it runs what is sent to it
+ /// from then on ([`behind`]): for the copy queue's fence.
+ pub(crate) const WAIT_COPY: u8 = 1;
+@@ -1017,3 +1123,174 @@ mod name_tests {
+         assert_eq!(names, wanted);
+     }
+ }
++
++#[cfg(test)]
++mod owner_landed_tests {
++    use super::*;
++    use windows::Win32::Graphics::Direct3D12::{
++        D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_TYPE_DEFAULT,
++        D3D12_RESOURCE_STATE_COMMON, ID3D12CommandAllocator, ID3D12Fence,
++    };
++
++    const NOTHING: &str = "test: nothing recorded";
++    const FIRST: &str = "test: the first copies";
++    const SECOND: &str = "test: the second copies";
++    const REFUSED: &str = "test: a mark past the list's two";
++    const UNSENT: &str = "test: a list not sent";
++    const UNLANDED: &str = "test: a run not landed";
++
++    /// The bytes of each buffer the copies read and write.
++    const BYTES: u64 = 256 << 20;
++
++    /// A buffer of [`BYTES`] on the card.
++    fn buffer(host: &crate::host::Host) -> ID3D12Resource {
++        let heap = D3D12_HEAP_PROPERTIES {
++            Type: D3D12_HEAP_TYPE_DEFAULT,
++            ..Default::default()
++        };
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++            Width: BYTES,
++            Height: 1,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            SampleDesc: DXGI_SAMPLE_DESC {
++                Count: 1,
++                Quality: 0,
++            },
++            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++            ..Default::default()
++        };
++        let mut made: Option<ID3D12Resource> = None;
++        let state = D3D12_RESOURCE_STATE_COMMON;
++        // SAFETY: plain object creation.
++        unsafe {
++            host.device.CreateCommittedResource(
++                &heap,
++                D3D12_HEAP_FLAG_NONE,
++                &desc,
++                state,
++                None,
++                &mut made,
++            )
++        }
++        .expect("a buffer on the card");
++        made.expect("a buffer on the card")
++    }
++
++    /// The sum under `name` on the graphics queue, if a list landed one.
++    fn summed(name: &str) -> Option<Sum> {
++        let sums = SUMS[crate::queues::GRAPHICS].lock().unwrap();
++        sums.as_ref().and_then(|sums| sums.get(name).copied())
++    }
++
++    /// With a D3D12 device and the sums on (the switch is read once, so it
++    /// is set for the whole process):
++    /// `LARP_CARD_TIMES=1 <larp-gpu test binary> --ignored owner_landed`.
++    /// Without the switch nothing is taken and there is nothing to check.
++    #[test]
++    #[ignore = "requires a D3D12 device and LARP_CARD_TIMES=1"]
++    fn a_list_its_owner_lands_is_summed_stretch_by_stretch_under_its_names() {
++        if !times() {
++            eprintln!("skipped: LARP_CARD_TIMES is not set, so no list takes timestamps");
++            return;
++        }
++        let host = crate::host::host().expect("a D3D12 device");
++        // SAFETY: plain object creation.
++        let (allocator, list, fence) = unsafe {
++            let allocator: ID3D12CommandAllocator = host
++                .device
++                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
++                .unwrap();
++            let list: ID3D12GraphicsCommandList = host
++                .device
++                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
++                .unwrap();
++            list.Close().unwrap();
++            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++            (allocator, list, fence)
++        };
++        let (from, to) = (buffer(host), buffer(host));
++        let copies = || {
++            for _ in 0..4 {
++                // SAFETY: an open list and two live buffers of this size.
++                unsafe { list.CopyBufferRegion(&to, 0, &from, 0, BYTES) };
++            }
++        };
++        let open = || {
++            // SAFETY: the list's last run is over, or it never ran.
++            unsafe {
++                allocator.Reset().unwrap();
++                list.Reset(&allocator, None).unwrap();
++            }
++        };
++        let run = |value: u64| {
++            // SAFETY: an open list, closed before it runs; our fence.
++            unsafe { list.Close().unwrap() };
++            host.run_own(&list, &fence, value).unwrap();
++            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
++            // SAFETY: our fence.
++            while unsafe { fence.GetCompletedValue() } < value {
++                assert!(std::time::Instant::now() < until, "the list did not run");
++                std::thread::sleep(std::time::Duration::from_millis(1));
++            }
++        };
++        let mut marks = OwnerLanded::default();
++
++        // Work behind the second mark only; a third mark is not taken but
++        // counted (other tests' lists may count theirs meanwhile).
++        open();
++        marks.begin(&list, NOTHING);
++        marks.mark(&list, FIRST);
++        copies();
++        let full = FULL.load(Ordering::Relaxed);
++        marks.mark(&list, REFUSED);
++        assert!(FULL.load(Ordering::Relaxed) > full);
++        marks.close(host, &list);
++        run(1);
++        marks.landed();
++
++        // A run that is not landed: the list's next run drops its marks.
++        open();
++        marks.begin(&list, UNLANDED);
++        marks.close(host, &list);
++        run(2);
++
++        // Work behind the first mark; the same name again is no mark; a
++        // second landing of one run adds nothing.
++        open();
++        marks.begin(&list, SECOND);
++        copies();
++        marks.mark(&list, SECOND);
++        marks.close(host, &list);
++        run(3);
++        marks.landed();
++        marks.landed();
++
++        // A list closed and not sent lands nothing.
++        open();
++        marks.begin(&list, UNSENT);
++        marks.close(host, &list);
++        // SAFETY: an open list.
++        unsafe { list.Close().unwrap() };
++        marks.not_sent();
++        marks.landed();
++
++        let (first, second) = (summed(FIRST).expect(FIRST), summed(SECOND).expect(SECOND));
++        let nothing = summed(NOTHING).expect(NOTHING);
++        eprintln!(
++            "ticks: {NOTHING} {}, {FIRST} {}, {SECOND} {}",
++            nothing.ticks, first.ticks, second.ticks
++        );
++        assert_eq!(
++            (first.stretches, second.stretches, nothing.stretches),
++            (1, 1, 1)
++        );
++        assert!(first.ticks > 0 && second.ticks > 0);
++        // The control: a stretch holds the work behind its own mark only.
++        assert!(nothing.ticks < first.ticks / 100);
++        for name in [REFUSED, UNSENT, UNLANDED] {
++            assert!(summed(name).is_none(), "{name}");
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 8f05cc7..6417d14 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -156,6 +156,17 @@ impl Generator {
+         }
+     }
+ 
++    /// What the card's time in its generation goes under
++    /// (`crate::cardzones`).
++    fn card_name(self) -> &'static str {
++        match self {
++            Generator::Dlss => "layer: DLSS frame generation",
++            Generator::Fsr => "layer: FSR frame generation",
++            Generator::Mvfg => "layer: MVFG frame generation",
++            Generator::Ditto => "layer: DittoSR frame generation",
++        }
++    }
++
+     /// The FidelityFX runtime of a generator on the FSR path.
+     fn library(self) -> crate::ffx::Library {
+         match self {
+@@ -1085,12 +1096,31 @@ impl View {
+     }
+ }
+ 
+-/// A list of ours and its allocator, and our fence's value behind its
+-/// last run.
++/// A list of ours and its allocator, our fence's value behind its last
++/// run, and that run's marks for the card's time.
+ struct OwnList {
+     allocator: ID3D12CommandAllocator,
+     list: ID3D12GraphicsCommandList,
+     sent: u64,
++    zones: crate::cardzones::OwnerLanded,
++}
++
++/// What the card's time goes under (`crate::cardzones`) in the list that
++/// generates, before the generation; and in a list that shows a picture.
++const CARD_KEPT: &str = "layer: frame generation's copies of the title's picture";
++const CARD_SHOWN: &str = "layer: frame generation's pictures into the window";
++
++/// Of lists whose last runs our fence was signalled `sent` behind (0: never
++/// run), the places of those that have run by the fence's value `finished`,
++/// in the order they ran.
++fn ran_in_order(sent: impl Iterator<Item = u64>, finished: u64) -> Vec<usize> {
++    let mut ran: Vec<(u64, usize)> = sent
++        .enumerate()
++        .filter(|&(_, sent)| sent != 0 && sent <= finished)
++        .map(|(place, sent)| (sent, place))
++        .collect();
++    ran.sort_unstable();
++    ran.into_iter().map(|(_, place)| place).collect()
+ }
+ 
+ /// The pictures of ours a frame goes through: the title's own, kept until
+@@ -1270,14 +1300,36 @@ impl Presenting {
+         })
+     }
+ 
++    /// With the card's time summed (`crate::cardzones::times`): every list
++    /// of ours that has run lands its marks, in the order the lists ran.
++    /// (A list landed already lands nothing.)
++    fn land(&mut self) {
++        if !crate::cardzones::times() {
++            return;
++        }
++        // SAFETY: our fence.
++        let finished = unsafe { self.fence.GetCompletedValue() };
++        for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
++            self.lists[place].zones.landed();
++        }
++    }
++
+     /// Records with `record` into a list of ours whose last run has
+     /// finished (a new one if none has), runs it on the graphics queue and
+     /// signals our fence behind it. False if there was no list or it did
+-    /// not run.
+-    fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
++    /// not run. The card's time in the list goes under `name` up to where
++    /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
++    fn run(
++        &mut self,
++        host: &Host,
++        name: &'static str,
++        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
++    ) -> bool {
+         // SAFETY: our fence.
+         let finished = unsafe { self.fence.GetCompletedValue() };
+         self.retiring.retain(|(value, _)| *value > finished);
++        // (Behind the fence's reading: the list taken below has landed.)
++        self.land();
+         let index = match self.lists.iter().position(|l| l.sent <= finished) {
+             Some(i) => i,
+             None => {
+@@ -1288,7 +1340,12 @@ impl Presenting {
+                         let list: ID3D12GraphicsCommandList =
+                             host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                         list.Close()?;
+-                        Ok(OwnList { allocator, list, sent: 0 })
++                        Ok(OwnList {
++                            allocator,
++                            list,
++                            sent: 0,
++                            zones: Default::default(),
++                        })
+                     })()
+                 };
+                 match made {
+@@ -1310,7 +1367,9 @@ impl Presenting {
+             (|| -> windows::core::Result<()> {
+                 own.allocator.Reset()?;
+                 own.list.Reset(&own.allocator, None)?;
+-                record(&own.list);
++                own.zones.begin(&own.list, name);
++                record(&own.list, &own.zones);
++                own.zones.close(host, &own.list);
+                 own.list.Close()?;
+                 host.run_own(&own.list, &self.fence, self.sent + 1)
+             })()
+@@ -1322,6 +1381,7 @@ impl Presenting {
+                 true
+             }
+             Err(e) => {
++                own.zones.not_sent();
+                 tracing::warn!(error = %e, "frame generation: a list of ours did not run");
+                 false
+             }
+@@ -1354,7 +1414,7 @@ impl Presenting {
+             && crate::planes::aspect_viewport(size).is_none();
+         // The layer's panel over the picture, if one shows: its buffer.
+         let mut panel = None;
+-        let ran = self.run(host, |list| {
++        let ran = self.run(host, CARD_SHOWN, |list, _| {
+             let mut state = D3D12_RESOURCE_STATE_PRESENT;
+             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
+                 if *state != next {
+@@ -1908,6 +1968,7 @@ fn switch(
+             // one; then nothing of ours runs when all of it is released.
+             p.catch_up(host);
+             p.wait();
++            p.land();
+         }
+         forget_inputs();
+         GENERATED_EACH.store(0, Relaxed);
+@@ -1984,6 +2045,8 @@ pub(crate) fn present(
+     if p.swap_chain != *swap_chain {
+         p.swap_chain = swap_chain.clone();
+     }
++    // (A frame that steps aside below records no list of ours.)
++    p.land();
+     // What still waits is shown in the window as it was when it was made.
+     p.catch_up(host);
+     p.window = (window, format);
+@@ -2073,7 +2136,7 @@ pub(crate) fn present(
+     // The colour without the interface is only wanted where the interface is no
+     // plane of the present ([`crate::hudless`]).
+     let hudless = if over.is_empty() { hudless } else { None };
+-    let ran = p.run(host, |list| {
++    let ran = p.run(host, CARD_KEPT, |list, zones| {
+         if feature.is_none() {
+             made = Some(make_feature(list, wanted).map(Arc::new));
+             feature = made.clone().flatten();
+@@ -2119,6 +2182,7 @@ pub(crate) fn present(
+                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                     )]);
+                 }
++                zones.mark(list, feature.made_for.generator.card_name());
+                 match &feature.of {
+                     Of::Ngx(ngx) => {
+                         let evaluation = Evaluation {
+@@ -2333,6 +2397,9 @@ fn pacer() {
+     let Some(host) = crate::host::host() else { return };
+     let mut presenting = held(&PRESENTING);
+     loop {
++        if let Some(p) = presenting.as_mut() {
++            p.land();
++        }
+         // The first generated picture not yet made: once the card has made
+         // it, the pictures that wait move by the time that took, so that
+         // each follows the one before by a whole step. Looked at every half
+@@ -2621,3 +2688,36 @@ mod pacing_tests {
+         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+     }
+ }
++
++#[cfg(test)]
++mod card_time_tests {
++    use super::{CARD_KEPT, CARD_SHOWN, Generator, ran_in_order};
++
++    /// The card's time is summed by a mark's name: two kinds of work under
++    /// one name are one row, and a name changed changes the rows a report
++    /// is read by.
++    #[test]
++    fn each_generator_and_each_list_of_ours_has_a_card_name_of_its_own() {
++        let mut names: Vec<&str> = Generator::ALL.iter().map(|g| g.card_name()).collect();
++        names.extend([CARD_KEPT, CARD_SHOWN]);
++        let wanted = [
++            "layer: DLSS frame generation",
++            "layer: FSR frame generation",
++            "layer: MVFG frame generation",
++            "layer: DittoSR frame generation",
++            "layer: frame generation's copies of the title's picture",
++            "layer: frame generation's pictures into the window",
++        ];
++        assert_eq!(names, wanted);
++    }
++
++    /// The profiler's row takes zones in the order the card ran them.
++    #[test]
++    fn lists_that_have_run_land_in_the_order_they_ran() {
++        // By place: run fifth, never run, run third, still to run, run fourth.
++        let sent = [5, 0, 3, 7, 4];
++        assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
++        assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
++        assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
++    }
++}

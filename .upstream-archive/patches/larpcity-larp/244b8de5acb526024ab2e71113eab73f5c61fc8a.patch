@@ -1,0 +1,95 @@
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 544767d..ea34fd7 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -225,11 +225,16 @@ fn env(s: &Setting) -> Option<(String, f64)> {
+         std::env::var(var).ok()?
+     };
+     let value = match s.target {
+-        Target::UpscalerScale => text
+-            .trim()
+-            .parse::<f64>()
+-            .ok()
+-            .filter(|v| (0.33..=1.0).contains(v)),
++        // One of the option's own values, by its text (as `settings.ini`
++        // takes it), or a part of the output's size.
++        Target::UpscalerScale => {
++            let t = text.trim();
++            s.choices
++                .iter()
++                .find(|c| c.text.eq_ignore_ascii_case(t))
++                .map(|c| c.value)
++                .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
++        }
+         Target::Field { .. } => text
+             .trim()
+             .parse::<u32>()
+@@ -1022,9 +1027,11 @@ fn thread() -> String {
+ mod tests {
+     use std::path::PathBuf;
+ 
+-    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Target, size_of};
++    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
+ 
+-    use super::{Opt, Pick, State, applying, file, get, legacy_ui_size, menu, parse, put, state};
++    use super::{
++        Opt, Pick, State, applying, env, file, get, legacy_ui_size, menu, parse, put, state,
++    };
+ 
+     #[test]
+     fn output_size_parses_exact_and_shorthand_presets() {
+@@ -1104,4 +1111,41 @@ mod tests {
+             assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
+         }
+     }
++
++    /// `upscaler_mode` read from a variable of its own, so no other test
++    /// or the user's environment can race it.
++    fn scale_from_env(value: &str) -> Option<(String, f64)> {
++        const VAR: &str = "LARP_TEST_663_UPSCALER_SCALE";
++        let def = SETTINGS
++            .iter()
++            .find(|s| s.target == Target::UpscalerScale)
++            .unwrap();
++        let s = Setting {
++            env: Some(VAR),
++            ..*def
++        };
++        // SAFETY: only this test reads or writes this variable.
++        unsafe { std::env::set_var(VAR, value) };
++        let got = env(&s);
++        // SAFETY: as above.
++        unsafe { std::env::remove_var(VAR) };
++        got
++    }
++
++    #[test]
++    fn upscaler_scale_env_takes_the_choice_names() {
++        assert_eq!(
++            scale_from_env("quality"),
++            Some(("quality".to_owned(), 2.0 / 3.0))
++        );
++        assert_eq!(
++            scale_from_env(" Ultra Performance "),
++            Some(("Ultra Performance".to_owned(), 1.0 / 3.0))
++        );
++        assert_eq!(scale_from_env("NATIVE"), Some(("NATIVE".to_owned(), 1.0)));
++        // A number still works, in range only.
++        assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
++        assert_eq!(scale_from_env("0.2"), None);
++        assert_eq!(scale_from_env("junk"), None);
++    }
+ }
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index e9ebdca..7f967f1 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -56,7 +56,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
+ | `LARP_MFG_UNLOCKER_DLL` | `<path>` | unset | Explicit path to an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`). Setting this alone enables loading even without `LARP_MFG_UNLOCKER=1` and warns if the path is missing. |
+ | `LARP_CVV` | `0`, `1`, `off`, `on` | `0` (`off`) | Opt-in NVIDIA NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50; also toggleable in `F10` -> `nvapi_cvv`, applies on next start). |
+ | `LARP_UPSCALER` | `off`, `dlss`, `fsr`, `dittosr` (or `0`..`3`, in that order) | unset: DLSS where ready, else FSR where ready, else the title's own | What answers the title's upscaler (wins over `settings.ini`). `off`/`0` leaves the title's own upscaler unhooked. |
+-| `LARP_UPSCALER_SCALE` | `<0.33..1.0>` (number only, not the menu names) | `0.5` (performance) | Render size as a fraction of the output size while DLSS, FSR or DittoSR upscales: `1` native, `0.77` ultra quality, `0.667` quality, `0.58` balanced, `0.5` performance, `0.333` ultra performance. |
++| `LARP_UPSCALER_SCALE` | `native`, `ultra quality`, `quality`, `balanced`, `performance`, `ultra performance`, or `0.33` .. `1.0` | `performance` (`0.5`) | Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: `native` 1, `ultra quality` 0.77, `quality` 0.667, `balanced` 0.58, `performance` 0.5, `ultra performance` 0.333 (any case). Wins over `upscaler_mode` in `settings.ini` (the `F10` row is then fixed). A value it cannot read is warned about in the log and not used. |
+ | `LARP_SHARPENING` | `off`, or `<0..1>` | `off` (`0`) | Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. |
+ | `LARP_FRAME_GENERATION` | `off`, `2x`..`6x` (or `0`..`6`) | `off` | Pictures generated between the title's frames: the numbers map `0` off, `1`/`2` → 2x, `3` → 3x, `4` → 4x, `5` → 5x, `6` → 6x. Needs DLSS, FSR or DittoSR upscaling (and see `LARP_FRAME_GENERATOR` for what generates them). |
+ | `LARP_REFLEX` | `off`, `on`, `boost` | `on` | NVIDIA Reflex low-latency mode: the driver starts each frame's game tick as late as the card can take the frame; `boost` also holds the card at its highest clock. (Distinct from `LARP_REFLEX_SLEEP` below.) |

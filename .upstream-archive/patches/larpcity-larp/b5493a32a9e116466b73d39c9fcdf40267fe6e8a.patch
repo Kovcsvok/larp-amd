@@ -1,0 +1,92 @@
+diff --git a/apps/larp/build.rs b/apps/larp/build.rs
+index c3b19ce..4403d35 100644
+--- a/apps/larp/build.rs
++++ b/apps/larp/build.rs
+@@ -129,6 +129,10 @@ fn compile(
+     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+ }
+ 
++/// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
++/// near 260 MB on the largest (3 MiB) source and near 110 MB on
++/// `191ecaed66eea3b1`, so the default four workers stay near 1 GB. (#249 is the
++/// driver's compiler at runtime, not dxc.)
+ fn parallel_jobs() -> usize {
+     if let Ok(val) = std::env::var("LARP_DXC_JOBS")
+         && let Ok(n) = val.trim().parse::<usize>()
+@@ -204,40 +208,30 @@ fn replacements() {
+     }
+     if !jobs.is_empty() {
+         let compiler = dxc();
+-        // Keep large compute shaders (e.g. >150 KiB such as 191ecaed66eea3b1)
+-        // serialized so peak compiler RAM never stacks across parallel workers (#249).
+-        const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
+-        let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
+-            .into_iter()
+-            .partition(|(from, _, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
+-        for (from, to, profile, heap_size, opt_flag) in serial_jobs {
+-            if let Err(e) = compile(&compiler, from, &to, profile, heap_size, opt_flag) {
+-                failed.push(e);
+-            }
+-        }
+-        if !parallel_jobs_list.is_empty() {
+-            let workers = parallel_jobs().min(parallel_jobs_list.len());
+-            let next = AtomicUsize::new(0);
+-            let compile_failed = Mutex::new(Vec::new());
+-            std::thread::scope(|scope| {
+-                for _ in 0..workers {
+-                    scope.spawn(|| {
+-                        loop {
+-                            let index = next.fetch_add(1, Ordering::Relaxed);
+-                            let Some(&(from, ref to, profile, heap_size, opt_flag)) = parallel_jobs_list.get(index) else {
+-                                break;
+-                            };
+-                            if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+-                                compile_failed.lock().unwrap().push((index, e));
+-                            }
++        // Every job runs in the pool (see `parallel_jobs`), largest first, so
++        // the longest compiles never start last and run alone.
++        jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
++        let workers = parallel_jobs().min(jobs.len());
++        let next = AtomicUsize::new(0);
++        let compile_failed = Mutex::new(Vec::new());
++        std::thread::scope(|scope| {
++            for _ in 0..workers {
++                scope.spawn(|| {
++                    loop {
++                        let index = next.fetch_add(1, Ordering::Relaxed);
++                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
++                            break;
++                        };
++                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
++                            compile_failed.lock().unwrap().push((index, e));
+                         }
+-                    });
+-                }
+-            });
+-            let mut compile_failed = compile_failed.into_inner().unwrap();
+-            compile_failed.sort_by_key(|(index, _)| *index);
+-            failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+-        }
++                    }
++                });
++            }
++        });
++        let mut compile_failed = compile_failed.into_inner().unwrap();
++        compile_failed.sort_by_key(|(index, _)| *index);
++        failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+     }
+     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+ }
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 8353766..b857f0f 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -151,7 +151,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_OPT_RELEASE_HELD` | `0`/`off` to disable (takes effect on restart) | on | Skips contending on `RELEASING` during speculative `queue::release_held` calls (`try_lock` + `RECHECK` handoff), and drops completed release-only COM uploads/shadows on a bounded low-priority `larp-reaper` thread. |
+ | `LARP_RESIDENCY_PRIORITY` | `0`, `off`, `false`, `no` to disable (takes effect on restart) | on | Sets tiered WDDM residency priorities (`ID3D12Device1::SetResidencyPriority`): `HIGH` for committed render targets, depth-stencil buffers, frame-generation/sharpening surfaces, and card buffer heaps; elevated (`NORMAL`–`HIGH` midpoint) for committed UAV textures, shader-writable card buffers, and CPU-visible VRAM (`GPU_UPLOAD` / NVAPI CVV); untouched `NORMAL` for read-only streamed textures; `LOW` for system-memory upload/read-back/shared heaps so WDDM evicts cold textures and staging memory before hot frame targets on 6–12 GiB GPUs. |
+ | `LARP_AUDIO_LOCK` | `1` to enable, `0`/`off` to disable | off | Locks APU heap pages (XMA input and rings) in the process's working set, up to 1 GiB, so a long session that has paged most of larp's committed memory out does not make a burst of new voices wait on those pages and miss the mixer's deadline. |
+-| `LARP_DXC_JOBS` | `<1..16>` | `min(cores, 4)` | Build-time worker cap for parallel `dxc` replacement shader compilation in `apps/larp/build.rs`; large shaders (`>150 KiB`, e.g. `191ecaed66eea3b1`) remain serialized to bound peak compiler memory. |
++| `LARP_DXC_JOBS` | `<1..16>` | `min(cores, 4)` | Build-time worker cap for parallel `dxc` replacement shader compilation in `apps/larp/build.rs`. Every source goes through the pool, largest first; each `dxc` peaks near 260 MB, so the default stays near 1 GB. |
+ | `LARP_FSR_AUTO_EXPOSURE` | `0`, `off`, `false`, `no` to disable | title / FSR default | Experimental AMD FSR-only override: clears `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE` when creating the FSR context. Unset preserves the title's flags. Ignored by DLSS and DittoSR. |
+ | `LARP_FSR_PRE_EXPOSURE` | positive finite float (e.g. `0.25`) | title default | Experimental AMD FSR-only override for `DispatchUpscale::pre_exposure`. Invalid, zero, negative, NaN and infinite values are ignored. Ignored by DLSS and DittoSR. |
+ | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in bounded per-thread cache (up to 16,384 entries/thread) for canonicalized `(address, desc)` lookups in `resource::texture_at`, avoiding `PLACED_TEXTURES` mutex contention on repeated draws (`PLACED_TEXTURES` is append-only for process lifetime). Trades small per-thread RAM (~1 MiB worst case per recording thread) for lower lock contention; tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090 (not yet measured in isolation on native Windows D3D12, AMD, or Intel). |

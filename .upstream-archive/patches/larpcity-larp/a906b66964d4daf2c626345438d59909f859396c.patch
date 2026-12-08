@@ -1,0 +1,32 @@
+diff --git a/docs/faq.md b/docs/faq.md
+index 76ac727..35e606e 100644
+--- a/docs/faq.md
++++ b/docs/faq.md
+@@ -70,7 +70,7 @@ Two possibilities:
+ ---
+ 
+ ### 8. Copying saves crashed Larp or started a new game from scratch!
+-- **Started from scratch:** You must copy **both** `saves\` **and** `storage\` into `Larp\data\7952987A\` (so you have `Larp\data\7952987A\saves\` and `Larp\data\7952987A\storage\`), with no extra nested folder.
++- **Started from scratch:** The active profile directory is normally `Larp\data\7952987A\` when using the bundled `series-s.cmd` / `series-x.cmd` launchers, which set `LARP_DATA_DIR` to the package's `data` folder. For a custom launcher, check its `LARP_DATA_DIR`; `larp.exe config` prints the effective `data_dir` when run in the same environment. If `LARP_DATA_DIR` is unset, the Windows default is `%LOCALAPPDATA%\larp\data`. Copy **both** `saves\` **and** `storage\` into that profile directory, with no extra nested folder.
+ - **Crashed on launch after copying:** Do **NOT** copy `settings.ini` or `temp\` from Darner/VIctory — only copy the **`saves`** and **`storage`** folders! Delete `Larp\data\7952987A\settings.ini` if you accidentally copied another port's settings file.
+ 
+ ---
+diff --git a/docs/setup-and-quickstart.md b/docs/setup-and-quickstart.md
+index 7fe8bd0..6eaa111 100644
+--- a/docs/setup-and-quickstart.md
++++ b/docs/setup-and-quickstart.md
+@@ -111,9 +111,11 @@ Saves are **100% compatible** across Darner, VIctory, FoxHound, and Larp because
+    - **Darner:** `%LOCALAPPDATA%\darner\data\7952987A\`
+    - **VIctory / FoxHound:** `%LOCALAPPDATA%\victory\data\7952987A\`
+ 3. Copy **both** the **`saves`** folder and the **`storage`** folder.
+-4. Paste them directly into **`Larp\data\7952987A\`** so the final paths are:
+-   - `Larp\data\7952987A\saves\`
+-   - `Larp\data\7952987A\storage\`
++4. Paste both folders into the active data directory's `7952987A` folder:
++   - **Bundled-launcher example** (`series-s.cmd` / `series-x.cmd`): `Larp\data\7952987A\saves\` and `Larp\data\7952987A\storage\`, because those launchers set `LARP_DATA_DIR` to the package's `data` folder.
++   - **Custom launcher / custom data directory**: `<data_dir>\7952987A\saves\` and `<data_dir>\7952987A\storage\`, where `<data_dir>` is the effective `LARP_DATA_DIR` value. Run `larp.exe config` in the same environment to see it.
++
++
+ 
+ > [!IMPORTANT]
+ > If you only copy `saves` without `storage`, or accidentally create an extra nested folder (`Larp\data\7952987A\7952987A\saves`), the game will treat the profile as empty, start from scratch, and overwrite it! Always keep a backup copy first.

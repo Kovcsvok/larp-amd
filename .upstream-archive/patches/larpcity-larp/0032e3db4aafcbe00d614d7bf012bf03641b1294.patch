@@ -1,0 +1,310 @@
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index 006545a..5d0faa6 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -394,6 +394,9 @@ thread_local! {
+     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
+     /// and whether [`pipeline`] passed one over because it had one.
+     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
++    /// This thread is making a pipeline a title thread waited for
++    /// ([`in_play`]).
++    static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+ }
+ 
+ /// `make`'s result and whether it was passed over: with `warming`, a
+@@ -416,6 +419,35 @@ pub(crate) fn passed_over() -> bool {
+     WARMING.get().1
+ }
+ 
++/// Runs `f` counting the pipelines it creates as in play: made by a title
++/// thread that waited for them ([`super::make::wait_for`]).
++pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
++    /// Puts the thread's earlier state back, also if `f` unwinds.
++    struct Restore(bool);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            IN_PLAY_NOW.with(|now| now.set(self.0));
++        }
++    }
++    let _restore = Restore(IN_PLAY_NOW.with(|now| now.replace(true)));
++    f()
++}
++
++/// Counts a creation towards the in-play split when this thread is in
++/// [`in_play`]: with its blob or compiled without one, and the time in the
++/// driver's creation call.
++fn note_in_play(from_blob: bool, driver: Duration) {
++    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
++        return;
++    }
++    let counts = if from_blob {
++        &COUNTS.in_play_from_blob
++    } else {
++        &COUNTS.in_play_compiled
++    };
++    counts.add(driver);
++}
++
+ /// What [`read`] found for a pipeline.
+ enum Found {
+     /// The host's blob.
+@@ -500,6 +532,10 @@ struct Counts {
+     /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
+     with_blob: [Timed; 3],
+     without: [Timed; 3],
++    /// Creation by a title thread that waited for it ([`in_play`]): with its
++    /// blob, and compiled without one.
++    in_play_from_blob: Timed,
++    in_play_compiled: Timed,
+     /// The bytes of the blobs pipelines were created with, by kind: what a
+     /// pipeline kept alive holds on the host's side is about its blob.
+     blob_bytes: [AtomicU64; 3],
+@@ -519,9 +555,30 @@ static COUNTS: Counts = Counts {
+     read: Timed::new(),
+     with_blob: [const { Timed::new() }; 3],
+     without: [const { Timed::new() }; 3],
++    in_play_from_blob: Timed::new(),
++    in_play_compiled: Timed::new(),
+     blob_bytes: [const { AtomicU64::new(0) }; 3],
+ };
+ 
++/// In-play creations of one kind (with a blob or compiled without one), with
++/// the time in the driver's creation call.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct InPlay {
++    pub(crate) n: u64,
++    pub(crate) total_ms: f64,
++    pub(crate) longest_ms: f64,
++}
++
++/// In-play creations from their blob and compiled without one ([`in_play`]).
++pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
++    let one = |timed: &Timed| InPlay {
++        n: timed.n(),
++        total_ms: timed.0[1].load(Relaxed) as f64 / 1e3,
++        longest_ms: timed.0[2].load(Relaxed) as f64 / 1e3,
++    };
++    (one(&COUNTS.in_play_from_blob), one(&COUNTS.in_play_compiled))
++}
++
+ /// Blobs the host refused at creation, by result code.
+ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
+ 
+@@ -562,7 +619,9 @@ fn pipeline_in<T>(
+             };
+             match made {
+                 Ok(pso) => {
+-                    COUNTS.with_blob[kind].add(created.elapsed());
++                    let driver = created.elapsed();
++                    COUNTS.with_blob[kind].add(driver);
++                    note_in_play(true, driver);
+                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                     LOADED.fetch_add(1, Relaxed);
+                     crate::host::trail(|| {
+@@ -607,7 +666,9 @@ fn pipeline_in<T>(
+         let _call = call("make", name);
+         create(None)?
+     };
+-    COUNTS.without[kind].add(created.elapsed());
++    let driver = created.elapsed();
++    COUNTS.without[kind].add(driver);
++    note_in_play(false, driver);
+     MADE.fetch_add(1, Relaxed);
+     crate::host::trail(|| {
+         format!(
+diff --git a/crates/larp-gpu/src/pipeline/blobs/tests.rs b/crates/larp-gpu/src/pipeline/blobs/tests.rs
+index 8b70a69..d8d4b61 100644
+--- a/crates/larp-gpu/src/pipeline/blobs/tests.rs
++++ b/crates/larp-gpu/src/pipeline/blobs/tests.rs
+@@ -313,3 +313,30 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
+     assert!(!blobs_switch(Some(" 0 ")));
+     assert!(!blobs_switch(Some("OFF")));
+ }
++
++/// The only user of [`in_play`] among the tests, so no other test writes
++/// these counters.
++#[test]
++fn in_play_splits_creations_from_their_blob_and_compiled() {
++    let scratch = Scratch::new();
++    let store = disk(&scratch.0, A);
++    let driver = Driver::default();
++    let (before_from_blob, before_compiled) = in_play_counts();
++
++    // No entry yet: compiled without one, its blob kept for the next.
++    in_play(|| driver.request(&store, BLOB_A, false));
++    // The kept blob: created from it.
++    in_play(|| driver.request(&store, BLOB_A, false));
++    driver.assert_calls(&[Call::Compiled, Call::Accepted(BLOB_A)]);
++
++    let (from_blob, compiled) = in_play_counts();
++    assert_eq!(compiled.n, before_compiled.n + 1);
++    assert_eq!(from_blob.n, before_from_blob.n + 1);
++    assert!(compiled.total_ms >= before_compiled.total_ms);
++    assert!(from_blob.total_ms >= before_from_blob.total_ms);
++
++    // Outside `in_play` a creation is not counted.
++    driver.request(&store, BLOB_A, false);
++    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
++    assert_eq!(in_play_counts(), (from_blob, compiled));
++}
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 9297dad..99cdc0d 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -647,6 +647,16 @@ fn made_so_far() -> u64 {
+ /// "host pipelines: all made" line).
+ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ 
++/// Every microsecond a title thread spent in a pipeline wait scope, sampled
++/// or not, including time in a compile past the frame's budget. Sequential
++/// waits for one draw add up; the scopes do not nest.
++static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
++
++/// [`BLOCKED_US`] in ms, for the log.
++fn blocked_ms() -> f64 {
++    BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
++}
++
+ /// Waits for `p` until it is made: on this thread if no worker has taken
+ /// it, else until the worker is done. The watchdog is fed meanwhile
+ /// ([`feeder`]).
+@@ -705,12 +715,14 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
+         }
+     }
+     let waited = started.elapsed();
++    BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+     if long_in_play(waited, holding_input()) {
+         // Said for the first 16 and then at each power of two: which pipeline
+         // a frame of the world stood for, and whether this thread made it.
+         static SAID: AtomicU64 = AtomicU64::new(0);
+         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+         if nth <= 16 || nth.is_power_of_two() {
++            let (from_blob, compiled) = super::blobs::in_play_counts();
+             tracing::info!(
+                 ms = waited.as_millis() as u64,
+                 made_by_this_thread = here,
+@@ -718,6 +730,14 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
+                 lasting = p.lasting(),
+                 shaders = ?p.shaders,
+                 nth,
++                created_in_play = from_blob.n + compiled.n,
++                created_in_play_from_blob = from_blob.n,
++                from_blob_driver_ms = format_args!("{:.1}", from_blob.total_ms),
++                from_blob_longest_ms = format_args!("{:.1}", from_blob.longest_ms),
++                created_in_play_compiled = compiled.n,
++                compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
++                compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
++                blocked_ms_total = format_args!("{:.3}", blocked_ms()),
+                 "pipeline: a draw or dispatch waited for its pipeline in play"
+             );
+         }
+@@ -755,12 +775,21 @@ fn end_episode() {
+     }
+     let took = ended.duration_since(e.began);
+     if took >= Duration::from_secs(1) {
++        let (from_blob, compiled) = super::blobs::in_play_counts();
+         tracing::debug!(
+             frames_begun_meanwhile = crate::frame::current().saturating_sub(e.frame),
+             first_frame = e.frame,
+             s = format_args!("{:.1}", took.as_secs_f64()),
+             pipelines_made_meanwhile = made_so_far().saturating_sub(e.made),
+             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed).saturating_sub(e.here),
++            created_in_play = from_blob.n + compiled.n,
++            created_in_play_from_blob = from_blob.n,
++            from_blob_driver_ms = format_args!("{:.1}", from_blob.total_ms),
++            from_blob_longest_ms = format_args!("{:.1}", from_blob.longest_ms),
++            created_in_play_compiled = compiled.n,
++            compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
++            compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
++            blocked_ms_total = format_args!("{:.3}", blocked_ms()),
+             waits = e.waits,
+             longest_s = format_args!("{:.1}", e.longest.as_secs_f64()),
+             still_being_made = waiting(),
+@@ -919,9 +948,12 @@ fn claim(p: &Pending) -> bool {
+ /// and the last one made says the queue ran out as a worker would (in one run
+ /// title threads made the last ones of world entry, and the "all
+ /// made" line after it never came).
++///
++/// Its creation is counted towards the in-play split
++/// ([`super::blobs::in_play`]).
+ fn make_here(p: &Pending) {
+     HERE_NOW.fetch_add(1, Ordering::Relaxed);
+-    p.make();
++    super::blobs::in_play(|| p.make());
+     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
+     MADE_HERE.fetch_add(1, Ordering::Relaxed);
+     finished();
+@@ -990,7 +1022,9 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
+         bump(p);
+         until_made(p, left);
+     }
+-    let waited = started.elapsed().min(left);
++    let whole = started.elapsed();
++    BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
++    let waited = whole.min(left);
+     {
+         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+         if spent.frame == frame {
+@@ -1331,7 +1365,9 @@ fn run_with_frame_budget(
+     }
+     let started = Instant::now();
+     f(left);
+-    let waited = started.elapsed().min(left);
++    let whole = started.elapsed();
++    BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
++    let waited = whole.min(left);
+     {
+         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
+         // A frame that began meanwhile has its own budget.
+@@ -1340,10 +1376,7 @@ fn run_with_frame_budget(
+         }
+     }
+     #[cfg(feature = "diagnostics")]
+-    crate::copystat::add(
+-        crate::copystat::C::PipelineWaitUs,
+-        started.elapsed().as_micros() as u64,
+-    );
++    crate::copystat::add(crate::copystat::C::PipelineWaitUs, whole.as_micros() as u64);
+ }
+ 
+ fn wait(p: &Pending, frame: u64) {
+@@ -1675,10 +1708,19 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
+ fn say_drained() {
+     use super::blobs::{LOADED, MADE};
+     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
++        let (from_blob, compiled) = super::blobs::in_play_counts();
+         tracing::debug!(
+             made = MADE.load(Ordering::Relaxed),
+             loaded = LOADED.load(Ordering::Relaxed),
+             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
++            created_in_play = from_blob.n + compiled.n,
++            created_in_play_from_blob = from_blob.n,
++            from_blob_driver_ms = format_args!("{:.1}", from_blob.total_ms),
++            from_blob_longest_ms = format_args!("{:.1}", from_blob.longest_ms),
++            created_in_play_compiled = compiled.n,
++            compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
++            compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
++            blocked_ms_total = format_args!("{:.3}", blocked_ms()),
+             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+             released_unasked = RELEASED.load(Ordering::Relaxed),
+@@ -2001,4 +2043,19 @@ mod tests {
+         );
+         assert_eq!(budgeted_wait(false, false, true, b), BudgetedWait::DefaultPath);
+     }
++
++    #[test]
++    fn blocked_time_counts_the_whole_wait_past_the_frame_budget() {
++        // A title thread making a pipeline itself does not stop at `left`:
++        // the counter keeps the compile past the budget, which the clamped
++        // value used for the give-back would drop.
++        static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
++        let before = BLOCKED_US.load(Ordering::Relaxed);
++        run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, |left| {
++            assert!(left <= Duration::from_millis(2));
++            std::thread::sleep(Duration::from_millis(20));
++        });
++        let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
++        assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
++    }
+ }

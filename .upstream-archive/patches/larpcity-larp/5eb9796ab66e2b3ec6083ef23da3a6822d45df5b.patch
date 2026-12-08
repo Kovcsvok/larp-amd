@@ -1,0 +1,138 @@
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 073a3f8..6bf7434 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -151,15 +151,21 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None,
+ 
+ /// The figures of this frame and the streamed textures' heaps' bytes at the
+ /// look that gave them; the system is asked at the first call of a frame
+-/// (and after [`HELD`] where none begins). `None`: the system reports none.
++/// (and after [`HELD`] where none begins). `None`: the system reports none,
++/// or no host is made yet (the frame line's telemetry asks too, and must
++/// not make one).
+ fn look() -> (Option<Figures>, u64) {
++    // Before the look is kept: a later caller with a host gets its own.
++    let Some(host) = crate::host::host_if_initialized() else {
++        return (None, 0);
++    };
+     let frame = crate::frame::current();
+     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+         return (l.figures, l.heaps);
+     }
+     let asked = ASKED.load(Relaxed);
+-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
++    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
+         budget: if asked == 0 { system } else { system.min(asked) },
+         system,
+         used,
+diff --git a/crates/larp-gpu/src/cardzones.rs b/crates/larp-gpu/src/cardzones.rs
+index 17742e7..ef89ce2 100644
+--- a/crates/larp-gpu/src/cardzones.rs
++++ b/crates/larp-gpu/src/cardzones.rs
+@@ -955,7 +955,10 @@ pub(crate) fn report() {
+     // Per queue, by the waits put on it: how its submissions stood.
+     let mut stood: Vec<String> = Vec::new();
+     for queue in 0..2 {
+-        let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
++        let hz = crate::host::host_if_initialized()
++            .and_then(|h| h.queue_clock(queue))
++            .map(|(_, hz)| hz)
++            .filter(|&hz| hz != 0);
+         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
+         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+             continue;
+diff --git a/crates/larp-gpu/src/copystat.rs b/crates/larp-gpu/src/copystat.rs
+index 3fd5a5c..a1a68b3 100644
+--- a/crates/larp-gpu/src/copystat.rs
++++ b/crates/larp-gpu/src/copystat.rs
+@@ -678,12 +678,12 @@ fn log_memory() {
+     let textures_now = crate::resource::census();
+     let census = textures_now.counts;
+     let copies_made = crate::resource::COPIES_MADE.load(Relaxed);
+-    let card = crate::host::host()
++    let card = crate::host::host_if_initialized()
+         .and_then(|h| h.video_memory())
+         .unwrap_or_default();
+     // Everything the system says of the two memory groups, beside the
+     // budget and use the lines below print.
+-    if let Some(h) = crate::host::host() {
++    if let Some(h) = crate::host::host_if_initialized() {
+         h.log_video_memory("with the memory line");
+     }
+     // What else holds memory: the map, on a thread of its own, with every
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index a63822c..7ca87b8 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -13859,6 +13859,57 @@ mod meter_tests {
+         );
+     }
+ 
++    /// Set in the process [`a_debug_second_leaves_the_host_uncreated`]
++    /// starts again for itself.
++    const UNCREATED_CHILD: &str = "LARP_METER_TEST_UNCREATED_CHILD";
++
++    /// A logged second at debug level, with the card's times asked for,
++    /// creates no host device: its lines read the card's figures only from
++    /// a host something else made (#1424). The host is made once per
++    /// process, so the second is counted in a process of its own.
++    #[test]
++    fn a_debug_second_leaves_the_host_uncreated() {
++        if std::env::var_os(UNCREATED_CHILD).is_some() {
++            let lines = Arc::new(Mutex::new(Vec::new()));
++            let capture = Lines(lines.clone(), tracing::Level::DEBUG);
++            let budget = tracing::subscriber::with_default(capture, || {
++                let hwnd = window();
++                let mut meter = Meter::new();
++                second(&mut meter, hwnd, 10, Duration::from_secs(5));
++                // The card's budget part of the host memory line, which a
++                // second writes only every 30 seconds, never at the first.
++                crate::cardmem::line(&crate::hostmem::now(), 0)
++            });
++            // The second was logged at debug level, with the card's times.
++            let lines = lines.lock().unwrap();
++            line(&lines, "indirect mesh dispatches: ");
++            line(&lines, "the card's time by what ran (LARP_CARD_TIMES), ");
++            assert!(budget.starts_with("; the card's budget: "), "{budget}");
++            assert!(
++                HOST.get().is_none(),
++                "the logged second created the host device"
++            );
++            return;
++        }
++        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
++            .args([
++                "--exact",
++                "host::meter_tests::a_debug_second_leaves_the_host_uncreated",
++                "--test-threads=1",
++            ])
++            .env(UNCREATED_CHILD, "1")
++            .env("LARP_CARD_TIMES", "1")
++            .output()
++            .expect("the test binary started again");
++        let said = format!(
++            "{}{}",
++            String::from_utf8_lossy(&out.stdout),
++            String::from_utf8_lossy(&out.stderr)
++        );
++        // One test run: a name that matches none passes with 0.
++        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
++    }
++
+     /// The lines logged from the frame line on.
+     fn from_the_frame_line(lines: &[String]) -> &[String] {
+         let at = lines.iter().position(|l| l.starts_with("10.0 fps, "));
+diff --git a/crates/larp-gpu/src/hostmem.rs b/crates/larp-gpu/src/hostmem.rs
+index f9c2b06..382d5f1 100644
+--- a/crates/larp-gpu/src/hostmem.rs
++++ b/crates/larp-gpu/src/hostmem.rs
+@@ -383,7 +383,7 @@ pub(crate) fn second() {
+     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+     let start = *START.get_or_init(Instant::now);
+     let now = start.elapsed().as_millis() as u64;
+-    let groups = crate::host::host().and_then(|h| h.video_memory_groups());
++    let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
+     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
+     let was_over = OVER.swap(over, Ordering::Relaxed);
+     let passed = over && !was_over;

@@ -1,0 +1,215 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 15bc1b0..2749a06 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -15232,6 +15232,17 @@ extern "system" fn window_proc(
+ /// Private message posted from the render thread to switch `hwnd` to
+ /// borderless fullscreen safely on its own Win32 message-loop thread.
+ const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
++
++/// What the layer does after Alt+Enter switched the shown window, given
++/// whether it is now borderless (`larp-hle`'s settings keep the mode, so the
++/// menu's row shows it and the next start opens in it). Only the key calls
++/// it: the menu's own switch ([`set_borderless`]) and the start's do not.
++static ON_ALT_ENTER: OnceLock<fn(bool)> = OnceLock::new();
++
++/// Sets what Alt+Enter's switch is followed by.
++pub fn on_alt_enter(switched: fn(bool)) {
++    let _ = ON_ALT_ENTER.set(switched);
++}
+ /// The window back as it was, if it is borderless ([`set_borderless`]).
+ const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
+ 
+@@ -15309,11 +15320,26 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
+         return false;
+     }
+     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
++        // On the window's own thread and synchronous: the style and place
++        // are changed and `WINDOWED` updated before it returns (only the
++        // menu's and the start's switches are posted, as `WM_APP_*`).
+         switch_borderless(HWND(hwnd));
++        report_key_switch(ON_ALT_ENTER.get());
+     }
+     true
+ }
+ 
++/// Gives `switched` what the window is after the key's switch: borderless
++/// while [`WINDOWED`] keeps how it was before. A switch that could not be
++/// made leaves `WINDOWED` as it was, so the mode reported is the unchanged
++/// one and nothing new is kept.
++fn report_key_switch(switched: Option<&fn(bool)>) {
++    let borderless = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some();
++    if let Some(switched) = switched {
++        switched(borderless);
++    }
++}
++
+ /// How a window was before [`switch_borderless`] made it cover its monitor.
+ struct Windowed {
+     hwnd: usize,
+@@ -15403,6 +15429,57 @@ fn switch_borderless(hwnd: HWND) {
+     }
+ }
+ 
++#[cfg(test)]
++mod alt_enter_tests {
++    use std::sync::atomic::{AtomicU8, Ordering};
++
++    use super::{WINDOWED, WINDOWPLACEMENT, Windowed, report_key_switch};
++
++    /// What the callback was last given: 0 nothing, 1 windowed, 2 borderless.
++    static GIVEN: AtomicU8 = AtomicU8::new(0);
++
++    fn record(borderless: bool) {
++        GIVEN.store(if borderless { 2 } else { 1 }, Ordering::SeqCst);
++    }
++
++    fn set_windowed(was: Option<Windowed>) {
++        *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = was;
++    }
++
++    fn a_window_before() -> Windowed {
++        Windowed { hwnd: 1, style: 0, ex_style: 0, placement: WINDOWPLACEMENT::default(), topmost: false }
++    }
++
++    /// The callback gets the mode the window ended in: borderless after a
++    /// switch to it, windowed after the way back, the unchanged mode after a
++    /// switch that could not be made, and nothing is called without one.
++    #[test]
++    fn the_key_switch_reports_the_resulting_mode() {
++        let switched: fn(bool) = record;
++        // Windowed -> borderless succeeded: `WINDOWED` keeps how it was.
++        set_windowed(Some(a_window_before()));
++        report_key_switch(Some(&switched));
++        let to_borderless = GIVEN.load(Ordering::SeqCst);
++        // Borderless -> windowed succeeded: `WINDOWED` is empty again.
++        set_windowed(None);
++        report_key_switch(Some(&switched));
++        let to_windowed = GIVEN.load(Ordering::SeqCst);
++        // Windowed -> borderless failed (place or monitor unknown): still empty.
++        GIVEN.store(0, Ordering::SeqCst);
++        report_key_switch(Some(&switched));
++        let after_failure = GIVEN.load(Ordering::SeqCst);
++        // No callback registered: nothing to call.
++        GIVEN.store(0, Ordering::SeqCst);
++        report_key_switch(None);
++        let unregistered = GIVEN.load(Ordering::SeqCst);
++        set_windowed(None);
++        assert_eq!(to_borderless, 2);
++        assert_eq!(to_windowed, 1);
++        assert_eq!(after_failure, 1, "a failed switch reports the unchanged (windowed) mode");
++        assert_eq!(unregistered, 0);
++    }
++}
++
+ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+     const CLASS: PCWSTR = w!("larp");
+     // SAFETY: registers our class once and creates a window of it.
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index c755eee..d46ecd2 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -133,7 +133,7 @@ pub mod wcdemand;
+ #[cfg(feature = "diagnostics")]
+ mod writers;
+ 
+-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
++pub use host::{alt_enter, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
+ pub use output_mode::{set_default_present_cap, set_present_size};
+ pub use hostmem::title_wc_heap;
+ pub use titleviews::title_memory_view;
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index ea34fd7..fa06bda 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -642,6 +642,14 @@ pub fn load(path: PathBuf) {
+         live: false,
+         applied: false,
+     });
++    larp_gpu::on_alt_enter(alt_enter_switched);
++}
++
++/// Alt+Enter switched the window, on the window's thread (`larp_gpu::on_alt_enter`).
++fn alt_enter_switched(borderless: bool) {
++    if let Some(s) = state().as_mut() {
++        extra::alt_enter_switched(s, borderless);
++    }
+ }
+ 
+ /// The title's settings manager is hooked: its apply always, its update's
+diff --git a/crates/larp-hle/src/settings/extra.rs b/crates/larp-hle/src/settings/extra.rs
+index 20b677c..d6e01c8 100644
+--- a/crates/larp-hle/src/settings/extra.rs
++++ b/crates/larp-hle/src/settings/extra.rs
+@@ -298,6 +298,28 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
+     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+ }
+ 
++/// Alt+Enter switched the window (`larp_gpu::on_alt_enter`): the display
++/// mode is kept as the menu's row keeps it, so the row shows what is on the
++/// screen and the next start opens in it. Nothing is kept while the
++/// environment or the command line fixes the option, as it goes first at the
++/// next start anyway.
++pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
++    let Some(i) = STARTS.iter().position(|o| o.key == "display_mode") else {
++        return;
++    };
++    if fixed(i) {
++        return;
++    }
++    let o = &STARTS[i];
++    let wanted = if borderless { "borderless" } else { "windowed" };
++    let to = o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0);
++    if current(s, i) == to {
++        return;
++    }
++    menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
++    println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
++}
++
+ const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
+     ("upscaler_mode", "ultra performance"),
+     ("texture_detail", "2 levels down"),
+@@ -529,6 +551,42 @@ mod tests {
+         }
+     }
+ 
++    /// Alt+Enter keeps the mode it switched to in the menu's file, the way
++    /// the menu's row does: borderless written, windowed (the default) taken
++    /// out, and a switch to what is already kept writes nothing.
++    #[test]
++    fn alt_enter_keeps_the_display_mode_for_the_next_start() {
++        if fixed(STARTS.iter().position(|o| o.key == "display_mode").expect("display_mode")) {
++            return; // LARP_DISPLAY_MODE set where the tests run: the option is fixed
++        }
++        let dir = std::env::temp_dir().join(format!("larp-extra-alt-enter-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).expect("a scratch folder");
++        let mut s = State {
++            path: dir.join("settings.ini"),
++            file: super::super::file::File::parse(""),
++            opts: Vec::new(),
++            menu: super::super::menu::Menu::default(),
++            manager: None,
++            live: false,
++            applied: false,
++        };
++        let kept = |s: &State| menu::value(s, "display_mode");
++        alt_enter_switched(&mut s, true);
++        let after_on = kept(&s);
++        let file_on = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
++        alt_enter_switched(&mut s, true);
++        let after_again = kept(&s);
++        alt_enter_switched(&mut s, false);
++        let after_off = kept(&s);
++        let file_off = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
++        let _ = std::fs::remove_dir_all(&dir);
++        assert_eq!(after_on.as_deref(), Some("borderless"));
++        assert!(file_on.contains("display_mode = borderless"), "{file_on:?}");
++        assert_eq!(after_again.as_deref(), Some("borderless"));
++        assert_eq!(after_off, None);
++        assert!(!file_off.contains("display_mode"), "{file_off:?}");
++    }
++
+     #[test]
+     fn every_start_option_has_a_default_first_and_distinct_values() {
+         for o in STARTS {

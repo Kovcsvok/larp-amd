@@ -1,0 +1,112 @@
+diff --git a/crates/larp-hle/src/modules/gameinput/mouse.rs b/crates/larp-hle/src/modules/gameinput/mouse.rs
+index b27ab46..e330aea 100644
+--- a/crates/larp-hle/src/modules/gameinput/mouse.rs
++++ b/crates/larp-hle/src/modules/gameinput/mouse.rs
+@@ -395,14 +395,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
+         key: "flight_yaw_left",
+         aliases: &[],
+         label: "Aircraft: yaw left (X)",
+-        about: "Pilot seat only: yaw / rudder left (sends X, GTA VI's aircraft scheme). Unbound by default (Classic PC profile: Q, Num7).",
++        about: "Pilot seat only: yaw / rudder left (sends X, the game's aircraft scheme). Unbound by default (Classic PC profile: Q, Num7).",
+         default_text: "none",
+     },
+     ControlMeta {
+         key: "flight_yaw_right",
+         aliases: &[],
+         label: "Aircraft: yaw right (B)",
+-        about: "Pilot seat only: yaw / rudder right (sends B, GTA VI's aircraft scheme). Unbound by default (Classic PC profile: E, Num9).",
++        about: "Pilot seat only: yaw / rudder right (sends B, the game's aircraft scheme). Unbound by default (Classic PC profile: E, Num9).",
+         default_text: "none",
+     },
+     ControlMeta {
+@@ -437,7 +437,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
+         key: "flight_fire",
+         aliases: &[],
+         label: "Aircraft: fire (RB)",
+-        about: "Pilot seat only: fire the aircraft's weapons (sends RB, GTA VI's aircraft scheme). Unbound by default (Classic PC profile: Space, Num0).",
++        about: "Pilot seat only: fire the aircraft's weapons (sends RB, the game's aircraft scheme). Unbound by default (Classic PC profile: Space, Num0).",
+         default_text: "none",
+     },
+     ControlMeta {
+@@ -1598,12 +1598,12 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
+     ("radio_wheel", "Q"),
+     ("headlights", "H"),
+     // Added after the profile shipped (see `PRESET_ADDITIONS`): puzzle drag
+-    // on the mouse's side buttons, and GTA V PC's flight keys (pilot seat only).
++    // on the mouse's side buttons, and classic PC flight keys (pilot seat only).
+     ("left_stick_drag", "MOUSE4"),
+     ("right_stick_drag", "MOUSE5"),
+-    // GTA VI's aircraft keys as upstream PR #482 defines them (WASD pitch / roll,
++    // The game's aircraft keys as upstream PR #482 defines them (WASD pitch / roll,
+     // Q / E yaw, Space fire; LMB / RMB stay the throttle triggers), plus the
+-    // numpad as GTA V PC has it (NumLock on). No key is bound twice.
++    // numpad as classic PC games have it (NumLock on). No key is bound twice.
+     ("flight_throttle_up", "NUMADD"),
+     ("flight_throttle_down", "NUMSUBTRACT"),
+     ("flight_yaw_left", "Q, NUM7"),
+@@ -2549,7 +2549,7 @@ const DEFAULT_DRAG_RANGE: f32 = 400.0;
+ static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
+ /// `flight_mouse` / `LARP_FLIGHT_MOUSE` (off by default): in the pilot's seat
+ /// (with flight keys bound) the mouse flies (pitch / roll on the left stick)
+-/// instead of turning the camera, as GTA V's "mouse control for flying".
++/// instead of turning the camera, like the classic PC "mouse control for flying".
+ static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
+ 
+ /// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
+@@ -2617,7 +2617,7 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
+     eval_buttons(&free, keys, mb_free, false, false, direct_active)
+ }
+ 
+-/// The pilot's-seat keys on the pad GTA VI's aircraft read (RT / LT throttle
++/// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
+ /// or climb / descend, X / B yaw, the left stick pitch and roll, RB fire, L3
+ /// the landing gear). Move keys that are not flight
+ /// keys still move the left stick; LMB / RMB stay RT / LT.
+@@ -2641,7 +2641,7 @@ fn apply_flight_overrides(
+     *left_y = (held(&f.pitch_down) - held(&f.pitch_up) + free(&[cfg.move_up]) - free(&[cfg.move_down])).clamp(-1.0, 1.0);
+     *right_trigger = right_trigger.max(held(&f.throttle_up));
+     *left_trigger = left_trigger.max(held(&f.throttle_down));
+-    // GTA VI's aircraft scheme (as documented in upstream PRs #482 and #794):
++    // the game's aircraft scheme (as documented in upstream PRs #482 and #794):
+     // yaw left / right are X / B, fire is RB, the landing gear is L3.
+     if held(&f.yaw_left) > 0.0 {
+         *buttons |= X;
+diff --git a/crates/larp-hle/src/vehicle.rs b/crates/larp-hle/src/vehicle.rs
+index e3ed0c8..422f6eb 100644
+--- a/crates/larp-hle/src/vehicle.rs
++++ b/crates/larp-hle/src/vehicle.rs
+@@ -11,7 +11,7 @@
+ //!   `gameinput::mouse` applies it; [`seat`] tells it where the player sits.
+ //! - Pilot-seat flight keys (`flight_*` / `flight_gear` in `controls.ini`,
+ //!   bound by the Classic PC controls profile, unbound by default): in the
+-//!   pilot's seat of a plane or helicopter the keys send GTA VI's aircraft
++//!   pilot's seat of a plane or helicopter the keys send the game's aircraft
+ //!   pad inputs (WASD / numpad pitch and roll, Q / E / numpad yaw, ...);
+ //!   [`seat`]'s `AircraftPilot` turns them on.
+ //! - No vehicle camera auto-center (`controls.ini` `vehicle_auto_center = 0`,
+diff --git a/docs/controls-and-input.md b/docs/controls-and-input.md
+index dace25f..dc7451b 100644
+--- a/docs/controls-and-input.md
++++ b/docs/controls-and-input.md
+@@ -51,7 +51,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
+ 
+ - **Horn / radio / headlights** (`horn = G`, `radio_wheel = Q`, `headlights = H` in `controls.ini`; unbound by default): while driving with `keyboard_driving` on, hold to sound the horn (`LS`), send D-pad Left (radio on foot, indicator / vehicle menu at the wheel), or toggle headlights (`B`). The key's on-foot action is replaced at the wheel.
+ 
+-- **Pilot-seat flight keys** (`flight_throttle_up/down`, `flight_yaw_left/right`, `flight_pitch_down/up`, `flight_roll_left/right`, `flight_fire`, `flight_gear`; unbound by default, the **Classic PC** profile binds the keys below): in the pilot's seat of a plane or helicopter the keys send the pad inputs of GTA VI's aircraft scheme: throttle / climb `RT`, brake / descend `LT`, yaw left / right `X` / `B`, pitch and roll on the left stick, fire `RB`, landing gear `L3`. Classic PC profile defaults (the keys of upstream PRs #482 / #794 plus the numpad as alternates): `W` or `Num8` nose down, `S` or `Num5` nose up, `A` or `Num4` roll left, `D` or `Num6` roll right, `Q` or `Num7` yaw left, `E` or `Num9` yaw right, `Num+` / `Num-` throttle up / down (`LMB` / `RMB` are `RT` / `LT` as always), `Space` or `Num0` fire, `G` landing gear. NumLock must be on for the numpad keys. A key bound to flying does only that while flying; `LMB` / `RMB` stay `RT` / `LT`. `flight_mouse = 1` (or `LARP_FLIGHT_MOUSE=1`, off by default) flies pitch / roll with the mouse instead of turning the camera. Not yet verified in game: the aircraft pad mapping follows the scheme described in upstream PRs #482 and #794.
++- **Pilot-seat flight keys** (`flight_throttle_up/down`, `flight_yaw_left/right`, `flight_pitch_down/up`, `flight_roll_left/right`, `flight_fire`, `flight_gear`; unbound by default, the **Classic PC** profile binds the keys below): in the pilot's seat of a plane or helicopter the keys send the pad inputs of the game's aircraft scheme: throttle / climb `RT`, brake / descend `LT`, yaw left / right `X` / `B`, pitch and roll on the left stick, fire `RB`, landing gear `L3`. Classic PC profile defaults (the keys of upstream PRs #482 / #794 plus the numpad as alternates): `W` or `Num8` nose down, `S` or `Num5` nose up, `A` or `Num4` roll left, `D` or `Num6` roll right, `Q` or `Num7` yaw left, `E` or `Num9` yaw right, `Num+` / `Num-` throttle up / down (`LMB` / `RMB` are `RT` / `LT` as always), `Space` or `Num0` fire, `G` landing gear. NumLock must be on for the numpad keys. A key bound to flying does only that while flying; `LMB` / `RMB` stay `RT` / `LT`. `flight_mouse = 1` (or `LARP_FLIGHT_MOUSE=1`, off by default) flies pitch / roll with the mouse instead of turning the camera. Not yet verified in game: the aircraft pad mapping follows the scheme described in upstream PRs #482 and #794.
+ 
+ These need build 1.0.2.1 (checked at start) and change nothing when left off.
+ 
+diff --git a/docs/controls.example.ini b/docs/controls.example.ini
+index b389a88..69109b8 100644
+--- a/docs/controls.example.ini
++++ b/docs/controls.example.ini
+@@ -81,7 +81,7 @@ dpad_right = RIGHT
+ ; left_stick_drag = MOUSE4
+ ; right_stick_drag = MOUSE5
+ ; stick_drag_range = 400
+-; Pilot seat (plane / helicopter) keys, GTA V PC style. Only in the pilot's seat
++; Pilot seat (plane / helicopter) keys, classic PC style. Only in the pilot's seat
+ ; (build 1.0.2.1); the key's normal action is replaced while flying. Numpad keys
+ ; need NumLock on. The Classic PC profile binds exactly these.
+ ; Classic PC profile defaults shown (the keys of upstream PRs #482 / #794, plus the

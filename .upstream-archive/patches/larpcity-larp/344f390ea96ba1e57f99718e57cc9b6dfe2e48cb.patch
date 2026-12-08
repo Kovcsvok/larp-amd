@@ -1,0 +1,187 @@
+diff --git a/README.md b/README.md
+index dd45d1e..94ec585 100644
+--- a/README.md
++++ b/README.md
+@@ -80,7 +80,7 @@ Both the **untouched original `larp` release (`1c2a608`)** and our **Community E
+ 
+ ## Reporting Bugs (`larp zip-logs`)
+ 
+-If you hit an issue not covered above, generate a sanitized log archive (your **Windows username is automatically stripped**):
++If you hit an issue not covered above, generate a log archive. Before sharing, check file names and contents for personal information. The tool masks common Windows and Linux profile paths in text.
+ 
+ ```powershell
+ & "C:\path\to\Larp\bin\larp.exe" zip-logs
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 8877700..b70e2ec 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -166,8 +166,7 @@ enum Command {
+     /// Show the paths the environment gives (`LARP_GAME_DIR`,
+     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
+     Config,
+-    /// Bundle the latest logs and settings into a `.zip` with the Windows
+-    /// username stripped out for safe bug reports.
++    /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
+     ZipLogs,
+     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
+     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
+diff --git a/apps/larp/src/ziplogs.rs b/apps/larp/src/ziplogs.rs
+index 8dc0d6f..641eb5e 100644
+--- a/apps/larp/src/ziplogs.rs
++++ b/apps/larp/src/ziplogs.rs
+@@ -1,5 +1,5 @@
+ //! `larp zip-logs`: bundles the latest logs and settings into a single `.zip`
+-//! with the Windows username stripped out for safe bug reporting.
++//! with common profile paths redacted in text entries.
+ 
+ use std::fs::{self, OpenOptions};
+ use std::io::{self, Write};
+@@ -8,18 +8,92 @@ use std::time::{SystemTime, UNIX_EPOCH};
+ 
+ use anyhow::{Context, Result};
+ 
++// Wine's Windows user can differ from the host account. Match the profile
++// directory itself, including mixed separators and escaped log paths.
+ fn sanitize_text(input: &str) -> String {
+-    let mut out = input.to_owned();
+-    if let Ok(user) = std::env::var("USERNAME") {
+-        if user.len() >= 2 {
+-            out = out.replace(&format!("C:\\Users\\{user}"), "C:\\Users\\<user>");
+-            out = out.replace(&format!("c:\\users\\{user}"), "c:\\users\\<user>");
+-            out = out.replace(&format!("C:/Users/{user}"), "C:/Users/<user>");
++    let mut out = String::with_capacity(input.len());
++    let mut copied = 0;
++    let sep = ['/', '\\'];
++    for (i, _) in input.match_indices(sep) {
++        if i < copied {
++            continue;
+         }
++        // Only absolute paths. Leave ordinary asset folders like data/users/ intact.
++        if input[..i]
++            .ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\'))
++        {
++            continue;
++        }
++        if input[i..].starts_with("//")
++            && (input[..i].ends_with("http:") || input[..i].ends_with("https:"))
++        {
++            continue;
++        }
++        let path = input[i..].trim_start_matches(sep);
++        let Some(end) = path.find(sep) else { continue };
++        let root = &path[..end];
++        if !root.eq_ignore_ascii_case("Users") && !root.eq_ignore_ascii_case("home") {
++            continue;
++        }
++        let rest = path[end..].trim_start_matches(sep);
++        let user = rest
++            .split(['/', '\\', '"', '\r', '\n', '\t', '\0'])
++            .next()
++            .unwrap_or_default();
++        // Preserve a trailing diagnostic. A space alone can be part of the name.
++        let user = user.split_once(": ").map_or(user, |(name, _)| name);
++        if user.is_empty() || matches!(user, "." | ".." | "<user>") {
++            continue;
++        }
++        let start = input.len() - rest.len();
++        out.push_str(&input[copied..start]);
++        out.push_str("<user>");
++        copied = start + user.len();
+     }
++    out.push_str(&input[copied..]);
+     out
+ }
+ 
++#[cfg(test)]
++mod redaction_tests {
++    use super::sanitize_text;
++
++    #[test]
++    fn masks_profile_components_without_relying_on_the_process_username() {
++        for (input, expected) in [
++            (r"D:\uSeRs\Example Name\logs", r"D:\uSeRs\<user>\logs"),
++            (r"C:/Users/Tést-user\cache", r"C:/Users/<user>\cache"),
++            (r"Z:\home\host-user\game", r"Z:\home\<user>\game"),
++            (
++                r#"{"path":"C:\\Users\\Example\\file"}"#,
++                r#"{"path":"C:\\Users\\<user>\\file"}"#,
++            ),
++            (
++                "a=/home/x/a b=/home/y/b",
++                "a=/home/<user>/a b=/home/<user>/b",
++            ),
++            ("\"/home/Example Name\"\r\nnext", "\"/home/<user>\"\r\nnext"),
++        ] {
++            assert_eq!(sanitize_text(input), expected);
++            assert_eq!(sanitize_text(expected), expected);
++        }
++    }
++
++    #[test]
++    fn preserves_unrelated_diagnostics() {
++        assert_eq!(
++            sanitize_text(r"C:\Users\Example Name: access denied"),
++            r"C:\Users\<user>: access denied"
++        );
++        assert_eq!(
++            sanitize_text("https://users/example/log"),
++            "https://users/example/log"
++        );
++        let input = r"data/users/mesh /home/../lib D:\UsersBackup\file C:\Users\";
++        assert_eq!(sanitize_text(input), input);
++    }
++}
++
+ fn crc32(data: &[u8]) -> u32 {
+     let mut crc = 0xFFFF_FFFFu32;
+     for &b in data {
+@@ -296,10 +370,8 @@ pub fn run() -> Result<()> {
+     let kb = fs::metadata(&zip_path)
+         .map_or(0, |m| m.len())
+         .div_ceil(1024);
+-    println!(
+-        "Logs zipped ({kb} KB, Windows username stripped): {}",
+-        zip_path.display()
+-    );
++    println!("Logs zipped ({kb} KB): {}", zip_path.display());
++    println!("Review the ZIP before sharing. File names and other personal information may remain.");
+     Ok(())
+ }
+ 
+@@ -427,9 +499,7 @@ mod encoding_tests {
+     /// out before: `fs::read_to_string` refused it and nothing said so.
+     #[test]
+     fn a_utf16_play_log_is_included_and_redacted() {
+-        let user = std::env::var("USERNAME").expect("USERNAME, which the redaction reads");
+-        assert!(user.len() >= 2, "a USERNAME the redaction acts on");
+-        let text = format!(r"INFO mods: C:\Users\{user}\Larp\bin\larp.exe")
++        let text = r"INFO mods: C:\Users\Example Name\Larp\bin\larp.exe".to_owned()
+             + "\r\nERROR device removed\r\n";
+         let mut bytes = vec![0xFF, 0xFE];
+         bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index f138d6b..e3fa9fe 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -10,7 +10,7 @@
+ | `larp.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `larp.exe` (no Admin needed). |
+ | `larp.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
+ | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
+-| `larp.exe zip-logs` | Bundles the `*.log` files from `logs/` and `bin/logs/` (kept under those paths in the archive, so two `play.log` files stay apart), `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `larp-logs-<timestamp>.zip` with your Windows username stripped out. The zip goes to `Larp\logs\` when that folder exists, otherwise to the package root (`Larp\`). |
++| `larp.exe zip-logs` | Bundles the `*.log` files from `logs/` and `bin/logs/` (kept under those paths in the archive, so two `play.log` files stay apart), `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `larp-logs-<timestamp>.zip`. The zip goes to `Larp\logs\` when that folder exists, otherwise to the package root (`Larp\`). Common profile paths in text are masked. Review the archive before sharing. |
+ | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
+ 
+ ---
+diff --git a/docs/troubleshooting-and-crashes.md b/docs/troubleshooting-and-crashes.md
+index 11177e2..db76e63 100644
+--- a/docs/troubleshooting-and-crashes.md
++++ b/docs/troubleshooting-and-crashes.md
+@@ -166,7 +166,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
+ 
+ ## 5. How to Report a Bug Properly (`larp zip-logs`)
+ 
+-If your issue isn't solved above, bundle your logs safely in one click (this **automatically strips your Windows username** from all paths!):
++If your issue isn't solved above, bundle your logs with the following steps. The tool masks common Windows and Linux profile paths in text. Review file names and contents for personal information before sharing.
+ 
+ 1. Open **PowerShell** or **Command Prompt** and run:
+    ```powershell

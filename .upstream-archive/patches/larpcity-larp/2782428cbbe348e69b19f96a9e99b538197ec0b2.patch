@@ -1,0 +1,29 @@
+diff --git a/tools/measure/analyze.py b/tools/measure/analyze.py
+index d4dcb7c..2fc5ccb 100644
+--- a/tools/measure/analyze.py
++++ b/tools/measure/analyze.py
+@@ -427,8 +427,8 @@ def compute_metrics(summary: dict, intervals: list[float]) -> dict:
+         for threshold, key in ((250, "frames_over_250ms"), (500, "frames_over_500ms"), (1000, "frames_over_1000ms")):
+             if metrics[key] is None:
+                 metrics[key] = sum(1 for value in ordered if value > threshold)
+-        if metrics["fps"] is None and metrics["median_ms"] and metrics["median_ms"] > 0:
+-            metrics["fps"] = round(1000.0 / metrics["median_ms"], 2)
++        if metrics["fps"] is None:
++            metrics["fps"] = round(1000.0 * len(intervals) / sum(intervals), 2)
+     return metrics
+ 
+ 
+diff --git a/tools/measure/tests/test_analyze.py b/tools/measure/tests/test_analyze.py
+index a0bbdfa..4a416d7 100644
+--- a/tools/measure/tests/test_analyze.py
++++ b/tools/measure/tests/test_analyze.py
+@@ -90,7 +90,8 @@ class AnalyzeTests(unittest.TestCase):
+         self.assertEqual(metrics["frames_over_250ms"], 1)
+         self.assertEqual(metrics["frames_over_500ms"], 1)
+         self.assertEqual(metrics["frames_over_1000ms"], 0)
+-        self.assertEqual(metrics["fps"], round(1000.0 / 16.7, 2))
++        # 100 intervals span 2.2533 seconds, including the 600 ms hitch.
++        self.assertEqual(metrics["fps"], 44.38)
+         self.assertIsNotNone(metrics["p95_ms"])
+         self.assertIsNotNone(metrics["p99_ms"])
+ 

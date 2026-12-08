@@ -1,0 +1,270 @@
+diff --git a/tools/frame-report/README.md b/tools/frame-report/README.md
+new file mode 100644
+index 0000000..bbc7525
+--- /dev/null
++++ b/tools/frame-report/README.md
+@@ -0,0 +1,22 @@
++# Compare frame timing windows
++
++Run with Python 3.9 or newer. Give the log, a start (inclusive), an end
++(exclusive) and a new output stem. Use the same scene and settings for each run.
++
++    python frame_report.py run.log 2026-01-01T09:00:00-03:00 2026-01-01T12:02:00Z sample
++    python -m unittest
++
++This example selects two minutes starting at noon UTC. Both boundaries and
++the presentation summary timestamps must include `Z` or a numeric offset
++such as `+05:30`. Fractions of a second may contain up to six digits. The
++tool compares instants in UTC and writes UTC timestamps ending in `Z`.
++It rejects missing offsets, invalid timestamps and empty or reversed intervals.
++
++The CSV keeps individual reports, selected by the timestamp of the presentation
++summary. The JSON gives FPS from frame-weighted milliseconds, the median of
++window P95 values and the largest reported interval. A full-run P95 cannot be
++reconstructed from window percentiles. Boundaries select whole reports.
++
++Optional GPU columns need LARP_CARD_TIMES=1 and a matching frame count.
++The logger lists only the heaviest zones. A missing zone stays unknown and
++coverage counts reports containing each metric. Queue waits may overlap.
+diff --git a/tools/frame-report/frame_report.py b/tools/frame-report/frame_report.py
+new file mode 100644
+index 0000000..44ed9ee
+--- /dev/null
++++ b/tools/frame-report/frame_report.py
+@@ -0,0 +1,135 @@
++"""Summarize Larp windows. A median of window P95s is not a global percentile."""
++import argparse
++import csv
++from datetime import datetime, timezone
++import json
++from pathlib import Path
++import re
++import statistics
++
++HOST = {
++    "ms": r"fps, ([\d.]+) ms/frame",
++    "prep": r"\(([\d.]+) ms preparing",
++    "draws": r"(\d+) draws/frame",
++    "dropped": r"dropped per frame: ([\d.]+)",
++}
++CARD = {
++    "gpu": r"graphics queue ([\d.]+) ms",
++    "unsent": r"a submission not yet sent ([\d.]+)",
++    "queued": r"a submission sent and not begun ([\d.]+)",
++    "copy_wait": r"behind a wait for the copy queue ([\d.]+)",
++    "bvh": r"ray-tracing structure builds ([\d.]+)",
++}
++
++
++def number(line, pattern):
++    match = re.search(pattern, line)
++    return float(match[1]) if match else None
++
++
++def timestamp(text):
++    """Parse an explicitly zoned log or CLI timestamp at microsecond precision."""
++    match = re.fullmatch(
++        r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)",
++        text,
++    )
++    if not match:
++        raise ValueError(f"expected ISO timestamp with Z or ±HH:MM, got {text!r}")
++    clock, fraction, zone = match.groups()
++    # Python 3.9 needs a numeric offset and a three- or six-digit fraction.
++    if fraction:
++        clock += "." + fraction.ljust(6, "0")
++    try:
++        return datetime.fromisoformat(clock + zone.replace("Z", "+00:00")).astimezone(timezone.utc)
++    except (ValueError, OverflowError) as exc:
++        raise ValueError(f"invalid timestamp {text!r}") from exc
++
++
++def windows(lines, start=None, end=None):
++    row = None
++    for lineno, raw in enumerate(lines, 1):
++        line = re.sub(r"\x1b\[[0-9;]*m", "", raw)
++        if "times between presents over " in line:
++            if row and row.get("ms"):
++                yield row
++            row = None
++            try:
++                instant = timestamp(line.split(maxsplit=1)[0])
++            except ValueError as exc:
++                raise ValueError(f"line {lineno}: {exc}") from exc
++            if (start is not None and instant < start) or (end is not None and instant >= end):
++                continue
++            count = number(line, r"presents over (\d+)")
++            if not count or any(number(line, key + r" ([\d.]+)") is None
++                                for key in ("median", "95th percentile", "longest")):
++                continue
++            row = dict(
++                utc=instant.isoformat().replace("+00:00", "Z"),
++                frames=int(count),
++                p50=number(line, r"median ([\d.]+)"),
++                p95=number(line, r"95th percentile ([\d.]+)"),
++                worst=number(line, r"longest ([\d.]+)"),
++            )
++        elif row and "dropped per frame:" in line and "ms" not in row:
++            row.update({k: number(line, p) for k, p in HOST.items()})
++        elif row and "card's time by what ran" in line:
++            count = number(line, r"per frame over (\d+) frames")
++            if count == row["frames"]:
++                row.update({k: number(line, p) for k, p in CARD.items()})
++    if row and row.get("ms"):
++        yield row
++
++
++def summarize(rows):
++    if not rows:
++        raise ValueError("No matching complete windows")
++
++    def average(key):
++        # Only the heaviest zones are printed. Missing is different from zero.
++        pairs = [(r[key], r["frames"]) for r in rows if r.get(key) is not None]
++        if not pairs:
++            return None
++        return round(sum(x * w for x, w in pairs) / sum(w for _, w in pairs), 3)
++
++    metrics = {k: average(k) for k in (*HOST, *CARD)}
++    return dict(
++        start=rows[0]["utc"],
++        end=rows[-1]["utc"],
++        windows=len(rows),
++        frames=sum(r["frames"] for r in rows),
++        fps=round(1000 / metrics["ms"], 2),
++        median_window_p95=statistics.median(r["p95"] for r in rows),
++        worst=max(r["worst"] for r in rows),
++        **metrics,
++        coverage={k: sum(r.get(k) is not None for r in rows) for k in metrics},
++    )
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("log", type=Path)
++    parser.add_argument("start", help="inclusive ISO timestamp with Z or a numeric offset")
++    parser.add_argument("end", help="exclusive ISO timestamp with Z or a numeric offset")
++    parser.add_argument("output", type=Path)
++    args = parser.parse_args()
++    try:
++        start, end = timestamp(args.start), timestamp(args.end)
++        if start >= end:
++            parser.error("start must be earlier than end")
++        with args.log.open(encoding="utf-8", errors="replace") as src:
++            rows = list(windows(src, start, end))
++    except (ValueError, OSError) as exc:
++        parser.error(str(exc))
++    if not rows:
++        parser.error("No complete windows in this UTC range")
++    result = summarize(rows)
++    if any(args.output.with_suffix(ext).exists() for ext in (".csv", ".json")):
++        parser.error("Choose a new output name")
++    with args.output.with_suffix(".csv").open("x", newline="", encoding="utf-8") as dest:
++        writer = csv.DictWriter(dest, fieldnames=list(dict.fromkeys(k for r in rows for k in r)))
++        writer.writeheader()
++        writer.writerows(rows)
++    out = json.dumps(result, indent=2)
++    with args.output.with_suffix(".json").open("x", encoding="utf-8") as dest:
++        dest.write(out + "\n")
++    print(out)
+diff --git a/tools/frame-report/test_frame_report.py b/tools/frame-report/test_frame_report.py
+new file mode 100644
+index 0000000..2402a4c
+--- /dev/null
++++ b/tools/frame-report/test_frame_report.py
+@@ -0,0 +1,95 @@
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++import frame_report
++
++
++class FrameTests(unittest.TestCase):
++    def test_weight_time_by_frames_and_keep_missing_zones_unknown(self):
++        lines = [
++            "2026-01-01T00:00:00Z times between presents over 10 frames: median 90, 95th percentile 120, longest 150",
++            "10 fps, 100 ms/frame, 10 draws/frame; dropped per frame: 0",
++            "card's time by what ran, per frame over 10 frames: graphics queue 23 ms",
++            "2026-01-01T00:00:01Z times between presents over 30 frames: median 48, 95th percentile 60, longest 80",
++            "20 fps, 50 ms/frame, 12 draws/frame; dropped per frame: 0",
++            "card's time by what ran, per frame over 29 frames: graphics queue 40 ms",
++            "2026-01-01T00:00:02Z times between presents over 2 frames: median 1, 95th percentile 2, longest 2",
++        ]
++        result = frame_report.summarize(list(frame_report.windows(lines)))
++        self.assertEqual(result["frames"], 40)
++        self.assertEqual(result["fps"], 16)
++        self.assertEqual(result["median_window_p95"], 90)
++        self.assertEqual(result["worst"], 150)
++        self.assertEqual(result["gpu"], 23)
++        self.assertEqual(result["coverage"]["gpu"], 1)
++        self.assertIsNone(result["bvh"])
++        self.assertEqual(result["dropped"], 0)
++
++    def test_color_missing_and_mismatched_windows(self):
++        header = "times between presents over 3 frames: median 22, 95th percentile 23, longest 24"
++        lines = [
++            "\x1b[2m2026-01-01T00:00:01Z\x1b[0m " + header,
++            "40 fps, 25 ms/frame, 100 draws/frame; dropped per frame: 1",
++            "card's time by what ran, per frame over 2 frames: graphics queue 21 ms",
++            "2026-01-01T00:00:02Z " + header,
++            "2026-01-01T00:00:03Z times between presents over 0 frames:",
++        ]
++        rows = list(frame_report.windows(lines))
++        self.assertEqual(len(rows), 1)
++        self.assertEqual(rows[0]["utc"], "2026-01-01T00:00:01Z")
++        self.assertIsNone(frame_report.summarize(rows)["gpu"])
++        with self.assertRaises(ValueError):
++            frame_report.summarize([])
++
++    def test_offsets_midnight_fraction_and_exclusive_end(self):
++        lines = []
++        for stamp in [
++            "2025-12-31T23:59:59.999999Z",
++            "2025-12-31T21:00:00-03:00",
++            "2026-01-01T05:30:00.249999+05:30",
++            "2026-01-01T00:00:00.250Z",
++        ]:
++            lines.extend([
++                stamp + " times between presents over 2 frames: median 1, 95th percentile 2, longest 2",
++                "20 fps, 50 ms/frame, 12 draws/frame; dropped per frame: 0",
++            ])
++        start = frame_report.timestamp("2026-01-01T01:00:00+01:00")
++        end = frame_report.timestamp("2025-12-31T21:00:00.25-03:00")
++        rows = list(frame_report.windows(lines, start, end))
++        self.assertEqual([r["utc"] for r in rows], [
++            "2026-01-01T00:00:00Z", "2026-01-01T00:00:00.249999Z",
++        ])
++        self.assertEqual(frame_report.summarize(rows)["end"], rows[-1]["utc"])
++
++    def test_reject_bad_log_timestamp(self):
++        for stamp in ["2026-01-01T00:00:00", "bad", "2026-01-01T00:00:00+03:60"]:
++            line = stamp + " times between presents over 2 frames: median 1, 95th percentile 2, longest 2"
++            with self.subTest(stamp=stamp), self.assertRaisesRegex(ValueError, "line 1"):
++                list(frame_report.windows([line]))
++
++    def test_cli_rejects_invalid_intervals_before_writing(self):
++        start = "2026-01-01T00:00:00Z"
++        with tempfile.TemporaryDirectory() as folder:
++            log = Path(folder) / "run.log"
++            log.write_text("", encoding="utf-8")
++            for end, message in [
++                ("2026-01-01T01:00:00", "timestamp"),
++                ("2026-02-30T01:00:00Z", "timestamp"),
++                ("2026-01-01T01:00:00+01:00", "earlier"),
++                ("2026-01-01T01:00:00+02:00", "earlier"),
++            ]:
++                with self.subTest(end=end):
++                    result = subprocess.run(
++                        [sys.executable, frame_report.__file__, log, start, end, Path(folder) / "out"],
++                        capture_output=True, text=True,
++                    )
++                    self.assertEqual(result.returncode, 2)
++                    self.assertIn(message, result.stderr)
++            self.assertEqual(list(Path(folder).iterdir()), [log])
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,88 @@
+diff --git a/.github/workflows/anti-malware-comments.yml b/.github/workflows/anti-malware-comments.yml
+index 3753711..1c255f4 100644
+--- a/.github/workflows/anti-malware-comments.yml
++++ b/.github/workflows/anti-malware-comments.yml
+@@ -3,11 +3,14 @@ name: Anti-Malware Comment Guard
+ on:
+   issue_comment:
+     types: [created, edited]
++  pull_request_review_comment:
++    types: [created, edited]
+   issues:
+     types: [opened, edited]
+ 
+ permissions:
+   issues: write
++  pull-requests: write
+ 
+ jobs:
+   scan-comment:
+@@ -18,12 +21,15 @@ jobs:
+         uses: actions/github-script@v7
+         with:
+           script: |
+-            const isComment = context.eventName === 'issue_comment';
+-            const body = isComment ? (context.payload.comment?.body || '') : (context.payload.issue?.body || '');
+-            const assoc = isComment
++            const isIssueComment = context.eventName === 'issue_comment';
++            const isReviewComment = context.eventName === 'pull_request_review_comment';
++            const body = (isIssueComment || isReviewComment)
++              ? (context.payload.comment?.body || '')
++              : (context.payload.issue?.body || '');
++            const assoc = (isIssueComment || isReviewComment)
+               ? (context.payload.comment?.author_association || '')
+               : (context.payload.issue?.author_association || '');
+-            const author = isComment
++            const author = (isIssueComment || isReviewComment)
+               ? (context.payload.comment?.user?.login || 'unknown')
+               : (context.payload.issue?.user?.login || 'unknown');
+ 
+@@ -56,9 +62,23 @@ jobs:
+ 
+             const owner = context.repo.owner;
+             const repo = context.repo.repo;
+-            const issue_number = context.payload.issue.number;
++            const issue_number = isReviewComment
++              ? context.payload.pull_request.number
++              : context.payload.issue.number;
+ 
+-            if (isComment) {
++            if (isReviewComment) {
++              await github.rest.pulls.deleteReviewComment({
++                owner,
++                repo,
++                comment_id: context.payload.comment.id,
++              });
++              await github.rest.issues.createComment({
++                owner,
++                repo,
++                issue_number,
++                body: `⚠️ **Automated Security Notice:** A review comment from \`@${author}\` was automatically deleted because it contained a known remote-execution / malware dropper pattern. **Never run PowerShell \`iex (irm ...)\` or encoded download commands posted by strangers.**`
++              });
++            } else if (isIssueComment) {
+               await github.rest.issues.deleteComment({
+                 owner,
+                 repo,
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 510190e..2f8f862 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -111,6 +111,7 @@ jobs:
+ 
+   windows-build-test:
+     name: Windows Build & Tests
++    needs: hygiene
+     runs-on: windows-latest
+     env:
+       CARGO_TERM_COLOR: always
+@@ -162,8 +163,8 @@ jobs:
+         if: steps.filter.outputs.code_changed == 'true'
+         run: cargo build --release -p larp
+ 
+-      - name: Upload PR test binary (7-day artifact)
+-        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true'
++      - name: Upload PR test binary (7-day artifact, trusted authors only)
++        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+         uses: actions/upload-artifact@v4
+         with:
+           name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}

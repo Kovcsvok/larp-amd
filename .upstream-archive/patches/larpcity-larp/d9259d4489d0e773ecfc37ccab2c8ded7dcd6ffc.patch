@@ -1,0 +1,68 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 2f660a4..ebc492b 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -384,7 +384,7 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
+     Ok(())
+ }
+ 
+-/// Unless `LARP_UPSCALER=off`: the title's FidelityFX upscaler is answered
++/// Unless `LARP_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
+ /// by DLSS, FSR or DittoSR (`larp_gpu::dlss`, `larp_gpu::fsr`): the four
+ /// FidelityFX imports go to the layer and the title's upscaler pick is
+ /// detoured to the FidelityFX path. Everything is checked first (the build's
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 648b4e2..10a8132 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -56,10 +56,35 @@ use crate::object::This;
+ 
+ /// The title's upscaler is answered by DLSS or FSR where the host has one
+ /// (checked when the title loads; with neither, the title keeps its own).
+-/// `LARP_UPSCALER=off` leaves the title's own, unhooked.
++/// `LARP_UPSCALER=off` (or `0`, its number) leaves the title's own, unhooked.
+ pub fn wanted() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| std::env::var("LARP_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
++    *ON.get_or_init(|| wanted_for(std::env::var("LARP_UPSCALER").ok().as_deref()))
++}
++
++/// [`wanted`] for the variable's value: every value but `off` or `0`, the
++/// settings' off by its text or its number (`larp_hle::settings`).
++fn wanted_for(value: Option<&str>) -> bool {
++    value.is_none_or(|v| {
++        let v = v.trim();
++        !(v.eq_ignore_ascii_case("off") || v == "0")
++    })
++}
++
++#[cfg(test)]
++mod wanted_tests {
++    use super::wanted_for;
++
++    #[test]
++    fn upscaler_off_by_text_or_number_is_unhooked() {
++        assert!(wanted_for(None));
++        for off in ["off", " OFF ", "0", " 0 "] {
++            assert!(!wanted_for(Some(off)), "{off:?}");
++        }
++        for on in ["dlss", "fsr", "dittosr", "1", "2", "3", ""] {
++            assert!(wanted_for(Some(on)), "{on:?}");
++        }
++    }
+ }
+ 
+ /// The upscalers: the title's own (TAA2), DLSS, FSR.
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index fa06bda..a689f42 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -242,7 +242,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
+             .filter(|r| (1..=1000).contains(r))
+             .map(f64::from),
+         // One of the option's own values, by its text, or its number; off
+-        // also leaves the title's upscaler unhooked
++        // (`off` or `0`) also leaves the title's upscaler unhooked
+         // (`larp_gpu::dlss::wanted`).
+         Target::Upscaler | Target::FrameGenerator => match text.trim() {
+             "0" if s.target == Target::Upscaler => Some(0.0),

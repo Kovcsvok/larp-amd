@@ -1,0 +1,3484 @@
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index db65fa0..b29fb4e 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -951,6 +951,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+ mod created;
+ pub(crate) mod host;
+ mod make;
++mod manifest;
+ pub(crate) mod samplers;
+ 
+ /// Has the blobs' writer append to the lists of the title's creations
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index 5d0faa6..a1854c1 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -40,7 +40,7 @@
+ //! - The list of the title's creations (`created`) is appended to by the
+ //!   writer (at most every 20 s, from the sweep), and at the end.
+ 
+-use std::collections::{BTreeMap, HashMap};
++use std::collections::{BTreeMap, HashMap, VecDeque};
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ use std::sync::mpsc::{Sender, channel};
+@@ -98,10 +98,71 @@ struct Store {
+     /// Entries awaiting the writer, or retained for this process when the
+     /// native device's identity could not be established.
+     pending: Arc<Pending>,
++    /// What `pending` retains for this process, with no `entries`
++    /// ([`retain`]): untouched while there is a writer. Always locked after
++    /// `pending`.
++    retained: Mutex<Retained>,
++    /// The most bytes `retained` holds ([`retain`]): [`retained_cap_now`]
++    /// for the run's store, given outright by tests so that none of them
++    /// depends on `LARP_PIPELINE_BLOBS_MEMORY_MB` in the environment.
++    retained_cap: u64,
++}
++
++/// The blobs retained in process with no folder for them ([`retain`]):
++/// their names oldest first with their sizes, and the sum of those.
++#[derive(Default)]
++struct Retained {
++    order: VecDeque<(String, usize)>,
++    bytes: u64,
++}
++
++/// What [`retain`] holds at most when `LARP_PIPELINE_BLOBS_MEMORY_MB` is not set.
++const RETAINED_MB_DEFAULT: u64 = 1024;
++
++/// What the blobs retained in process may take, in bytes
++/// (`LARP_PIPELINE_BLOBS_MEMORY_MB`, [`RETAINED_MB_DEFAULT`] if unset or
++/// not a number; 0 retains none). Unbounded, a run of 94,000 pipelines
++/// kept 4.9 GB of blobs it would mostly never read again.
++fn retained_cap(value: Option<&str>) -> u64 {
++    value
++        .and_then(|v| v.trim().parse::<u64>().ok())
++        .unwrap_or(RETAINED_MB_DEFAULT)
++        .saturating_mul(1 << 20)
++}
++
++fn retained_cap_now() -> u64 {
++    static CAP: OnceLock<u64> = OnceLock::new();
++    *CAP.get_or_init(|| retained_cap(std::env::var("LARP_PIPELINE_BLOBS_MEMORY_MB").ok().as_deref()))
++}
++
++/// Retains `blob` under `name` in `map` for this process, the oldest
++/// evicted first to keep at most `cap` bytes of blobs; one already under
++/// `name` (a refused blob replaced) leaves first, so each name is counted
++/// once. A blob larger than `cap` is not retained (and with `cap` 0 none
++/// is): it is made again when asked for.
++fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &str, blob: Arc<[u8]>, cap: u64) {
++    if map.remove(name).is_some()
++        && let Some(at) = retained.order.iter().position(|(n, _)| n == name)
++        && let Some((_, len)) = retained.order.remove(at)
++    {
++        retained.bytes -= len as u64;
++    }
++    let len = blob.len();
++    if cap == 0 || len as u64 > cap {
++        return;
++    }
++    map.insert(name.to_owned(), blob);
++    retained.order.push_back((name.to_owned(), len));
++    retained.bytes += len as u64;
++    while retained.bytes > cap {
++        let Some((oldest, len)) = retained.order.pop_front() else { break };
++        map.remove(&oldest);
++        retained.bytes -= len as u64;
++    }
+ }
+ 
+ impl Store {
+-    fn new(root: &Path, scope: Scope<'_>) -> Self {
++    fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
+         let entries = match scope {
+             Scope::NativeWindows(Some(identity)) => {
+                 let adapter = blake3::Hash::from_bytes(identity.adapter);
+@@ -113,7 +174,7 @@ impl Store {
+             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
+             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
+         };
+-        Self { entries, pending: Arc::default() }
++        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+     }
+ 
+     fn on_disk(&self, name: &str) -> bool {
+@@ -142,7 +203,7 @@ fn store() -> Option<&'static Store> {
+                 Scope::Wine { pix, vkd3d }
+             }
+         };
+-        let store = Store::new(dir, scope);
++        let store = Store::new(dir, scope, retained_cap_now());
+         if let Some(entries) = &store.entries {
+             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
+         } else {
+@@ -241,6 +302,11 @@ pub(crate) fn save_created() {
+         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
+         _ => {}
+     }
++    match super::manifest::flush() {
++        Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
++        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
++        None => {}
++    }
+ }
+ 
+ /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
+@@ -397,6 +463,28 @@ thread_local! {
+     /// This thread is making a pipeline a title thread waited for
+     /// ([`in_play`]).
+     static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    /// The name of the pipeline [`pipeline`] was last asked for on this
++    /// thread ([`take_last_name`]).
++    static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
++}
++
++/// The name on disk of the pipeline [`pipeline`] was last asked for on this
++/// thread, made, loaded or passed over, taken (so `None` until it is asked
++/// for another): what `super::manifest` keeps against a title pipeline's key.
++pub(crate) fn take_last_name() -> Option<String> {
++    LAST_NAME.with(|name| name.borrow_mut().take())
++}
++
++/// The folder this run's blobs are kept in: `None` with the blobs off
++/// ([`blobs_on`]), without a cache folder, or with blobs kept in process.
++pub(crate) fn entries_dir() -> Option<&'static Path> {
++    store()?.entries.as_deref()
++}
++
++/// Whether the blob named `name` is queued for the writer or on disk
++/// ([`Store::on_disk`]): what [`unless_on_disk`] passes a pipeline over for.
++pub(crate) fn on_disk(name: &str) -> bool {
++    store().is_some_and(|store| store.on_disk(name))
+ }
+ 
+ /// `make`'s result and whether it was passed over: with `warming`, a
+@@ -582,7 +670,9 @@ pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
+ /// Blobs the host refused at creation, by result code.
+ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
+ 
+-/// Pipelines not created because their entry was there ([`unless_on_disk`]).
++/// Pipelines not created because their entry was there ([`unless_on_disk`])
++/// and nothing asked for them: counted by `super::make` once released, so one
++/// a draw asked for meanwhile, and that is made after all, is not counted.
+ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
+ 
+ /// The pipeline named `name`, of `kind`: by `create` with its cached blob
+@@ -603,9 +693,9 @@ fn pipeline_in<T>(
+     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
+     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
+ ) -> windows::core::Result<T> {
++    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+         WARMING.set((true, true));
+-        PASSED_OVER.fetch_add(1, Relaxed);
+         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+     }
+     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+@@ -718,11 +808,16 @@ enum Job {
+     Created,
+ }
+ 
+-/// Publishes the blob for this process and, when scoped, for later runs.
++/// Publishes the blob for this process and, when scoped, for later runs;
++/// with no folder for them, retained in process within a cap ([`retain`]).
+ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(dir) = &store.entries else {
++        let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
++        retain(&mut pending, &mut retained, name, blob, store.retained_cap);
++        return;
++    };
+     pending.insert(name.to_owned(), blob.clone());
+-    let Some(dir) = &store.entries else { return };
+     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+     if !send(Job::Entry {
+         dir: dir.clone(),
+@@ -741,6 +836,12 @@ pub(crate) fn queued_writes() -> u64 {
+     COUNTS.queue.load(Relaxed)
+ }
+ 
++/// The most entries given to the writer and not written yet at once, since
++/// the start.
++pub(crate) fn queue_peak() -> u64 {
++    COUNTS.queue_peak.load(Relaxed)
++}
++
+ /// Removes a completed job's blob if a later job has not replaced it.
+ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
+     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+diff --git a/crates/larp-gpu/src/pipeline/blobs/hardware_test.rs b/crates/larp-gpu/src/pipeline/blobs/hardware_test.rs
+index 8a041cf..a9e3a5c 100644
+--- a/crates/larp-gpu/src/pipeline/blobs/hardware_test.rs
++++ b/crates/larp-gpu/src/pipeline/blobs/hardware_test.rs
+@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Dxgi::{
+ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+ use windows::core::{Interface, s};
+ 
+-use super::{Scope, Store, cached_blob, end, name, path_of, pipeline_in};
++use super::{RETAINED_MB_DEFAULT, Scope, Store, cached_blob, end, name, path_of, pipeline_in};
+ use crate::host;
+ 
+ const WORDS: usize = 64;
+@@ -208,7 +208,7 @@ fn native_windows_compute_blob_dispatch() {
+     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+         .join("../../target")
+         .join(format!("pso-dispatch-{}-{stamp}", std::process::id()));
+-    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)));
++    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_MB_DEFAULT << 20);
+     let root = host::root_signature_from_params(
+         &device,
+         &[host::root_param_descriptor(
+@@ -251,7 +251,7 @@ fn native_windows_compute_blob_dispatch() {
+     );
+     drop(store);
+ 
+-    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)));
++    let store = Store::new(&dir, Scope::NativeWindows(Some(identity)), RETAINED_MB_DEFAULT << 20);
+     let (warm, warm_attempts) = compute_pipeline(&device, &root, &code, &store, &name);
+     assert_eq!(
+         warm_attempts,
+diff --git a/crates/larp-gpu/src/pipeline/blobs/tests.rs b/crates/larp-gpu/src/pipeline/blobs/tests.rs
+index 1595add..c378b0c 100644
+--- a/crates/larp-gpu/src/pipeline/blobs/tests.rs
++++ b/crates/larp-gpu/src/pipeline/blobs/tests.rs
+@@ -130,8 +130,12 @@ impl Driver {
+     }
+ }
+ 
++/// The in-process retention cap tests give their stores: the default's,
++/// whatever `LARP_PIPELINE_BLOBS_MEMORY_MB` says in the environment.
++const CAP: u64 = RETAINED_MB_DEFAULT << 20;
++
+ fn disk(root: &Path, identity: WindowsIdentity) -> Store {
+-    Store::new(root, Scope::NativeWindows(Some(identity)))
++    Store::new(root, Scope::NativeWindows(Some(identity)), CAP)
+ }
+ 
+ fn entry(store: &Store) -> PathBuf {
+@@ -245,7 +249,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
+         write(&scratch.0.join(folder), PSO, blob, false);
+     }
+ 
+-    let memory = Store::new(&scratch.0, Scope::NativeWindows(None));
++    let memory = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
+     assert!(memory.entries.is_none());
+     assert!(!driver.request(&memory, BLOB_A, true));
+     driver.assert_calls(&[Call::Compiled]);
+@@ -254,7 +258,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
+     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+     drop(memory);
+ 
+-    let next_process = Store::new(&scratch.0, Scope::NativeWindows(None));
++    let next_process = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
+     assert!(!next_process.on_disk(PSO));
+     assert_eq!(
+         fs::read_dir(&scratch.0).unwrap().count(),
+@@ -333,7 +337,7 @@ fn wine_preserves_existing_blob_paths_and_reads() {
+     ] {
+         let legacy = scratch.0.join(folder);
+         write(&legacy, PSO, BLOB_A, false);
+-        let store = Store::new(&scratch.0, Scope::Wine { pix, vkd3d });
++        let store = Store::new(&scratch.0, Scope::Wine { pix, vkd3d }, CAP);
+         assert_eq!(store.entries.as_deref(), Some(legacy.as_path()));
+         assert!(driver.request(&store, BLOB_A, true));
+         driver.assert_calls(&[]);
+@@ -342,6 +346,132 @@ fn wine_preserves_existing_blob_paths_and_reads() {
+     }
+ }
+ 
++fn retained_names(retained: &Retained) -> Vec<&str> {
++    retained.order.iter().map(|(name, _)| name.as_str()).collect()
++}
++
++/// The ledger matches the map: the same names, and bytes the sum of both.
++fn assert_ledger(map: &HashMap<String, Arc<[u8]>>, retained: &Retained) {
++    let mut names = retained_names(retained);
++    names.sort_unstable();
++    let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
++    keys.sort_unstable();
++    assert_eq!(names, keys);
++    let ledger: u64 = retained.order.iter().map(|(_, len)| *len as u64).sum();
++    let held: u64 = map.values().map(|blob| blob.len() as u64).sum();
++    assert_eq!(retained.bytes, ledger);
++    assert_eq!(retained.bytes, held);
++}
++
++fn blob(len: usize) -> Arc<[u8]> {
++    vec![0xAB; len].into()
++}
++
++#[test]
++fn retained_blobs_evict_oldest_first_within_the_cap() {
++    let (mut map, mut retained) = (HashMap::new(), Retained::default());
++    retain(&mut map, &mut retained, "a", blob(4), 10);
++    retain(&mut map, &mut retained, "b", blob(4), 10);
++    assert_eq!(retained_names(&retained), ["a", "b"]);
++    assert_eq!(retained.bytes, 8);
++    retain(&mut map, &mut retained, "c", blob(4), 10);
++    assert_eq!(retained_names(&retained), ["b", "c"]);
++    assert!(!map.contains_key("a"));
++    assert_ledger(&map, &retained);
++    // Exactly at the cap stays.
++    retain(&mut map, &mut retained, "d", blob(2), 10);
++    assert_eq!(retained_names(&retained), ["b", "c", "d"]);
++    assert_eq!(retained.bytes, 10);
++    // One that needs two evicted.
++    retain(&mut map, &mut retained, "e", blob(7), 10);
++    assert_eq!(retained_names(&retained), ["d", "e"]);
++    assert_eq!(retained.bytes, 9);
++    assert_ledger(&map, &retained);
++}
++
++#[test]
++fn a_retained_blob_replaced_is_counted_once_and_as_the_newest() {
++    let (mut map, mut retained) = (HashMap::new(), Retained::default());
++    retain(&mut map, &mut retained, "a", blob(4), 10);
++    retain(&mut map, &mut retained, "b", blob(4), 10);
++    let replacement = blob(3);
++    retain(&mut map, &mut retained, "a", replacement.clone(), 10);
++    assert_eq!(retained_names(&retained), ["b", "a"]);
++    assert_eq!(retained.bytes, 7);
++    assert!(Arc::ptr_eq(&map["a"], &replacement));
++    assert_ledger(&map, &retained);
++    // The oldest is now "b", not the replaced "a".
++    retain(&mut map, &mut retained, "c", blob(4), 10);
++    assert_eq!(retained_names(&retained), ["a", "c"]);
++    assert_ledger(&map, &retained);
++    // The same name again and again never drifts.
++    for len in [1, 5, 2, 6] {
++        retain(&mut map, &mut retained, "c", blob(len), 10);
++        assert_ledger(&map, &retained);
++    }
++    assert_eq!(retained_names(&retained), ["a", "c"]);
++    assert_eq!(retained.bytes, 9);
++}
++
++#[test]
++fn a_blob_over_the_cap_is_not_retained_and_drops_the_one_it_replaces() {
++    let (mut map, mut retained) = (HashMap::new(), Retained::default());
++    retain(&mut map, &mut retained, "a", blob(4), 10);
++    retain(&mut map, &mut retained, "big", blob(11), 10);
++    assert_eq!(retained_names(&retained), ["a"]);
++    assert!(!map.contains_key("big"));
++    // A refused blob's replacement too large: the refused one goes as well.
++    retain(&mut map, &mut retained, "a", blob(11), 10);
++    assert!(map.is_empty());
++    assert_eq!(retained.bytes, 0);
++    assert_ledger(&map, &retained);
++}
++
++#[test]
++fn a_cap_of_zero_retains_nothing() {
++    let (mut map, mut retained) = (HashMap::new(), Retained::default());
++    retain(&mut map, &mut retained, "a", blob(4), 0);
++    retain(&mut map, &mut retained, "empty", blob(0), 0);
++    assert!(map.is_empty());
++    assert!(retained.order.is_empty());
++    assert_eq!(retained.bytes, 0);
++}
++
++/// The cap a store is given is the one it keeps to, whatever the
++/// environment says (`retained_cap_now` is read only for the run's store):
++/// with 0, a store without a folder reuses nothing, and with room, the same
++/// store reuses its blob.
++#[test]
++fn a_process_store_keeps_to_the_cap_it_is_given() {
++    let scratch = Scratch::new();
++    let driver = Driver::default();
++    let none = Store::new(&scratch.0, Scope::NativeWindows(None), 0);
++    assert!(none.entries.is_none());
++    for _ in 0..2 {
++        assert!(!driver.request(&none, BLOB_A, true), "nothing retained to pass over for");
++        driver.assert_calls(&[Call::Compiled]);
++        assert!(!none.on_disk(PSO));
++    }
++    assert!(none.pending.lock().unwrap().is_empty());
++
++    let room = Store::new(&scratch.0, Scope::NativeWindows(None), BLOB_A.len() as u64);
++    assert!(!driver.request(&room, BLOB_A, true));
++    driver.assert_calls(&[Call::Compiled]);
++    assert!(room.on_disk(PSO));
++    assert!(driver.request(&room, BLOB_A, true), "retained: passed over");
++    assert!(!driver.request(&room, BLOB_A, false));
++    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
++}
++
++#[test]
++fn retained_cap_reads_megabytes_with_a_default() {
++    assert_eq!(retained_cap(None), RETAINED_MB_DEFAULT << 20);
++    assert_eq!(retained_cap(Some("not a number")), RETAINED_MB_DEFAULT << 20);
++    assert_eq!(retained_cap(Some(" 16 ")), 16 << 20);
++    assert_eq!(retained_cap(Some("0")), 0);
++    assert_eq!(retained_cap(Some(&u64::MAX.to_string())), u64::MAX);
++}
++
+ #[test]
+ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
+     assert!(blobs_switch(None));
+diff --git a/crates/larp-gpu/src/pipeline/created.rs b/crates/larp-gpu/src/pipeline/created.rs
+index fde0afc..9422909 100644
+--- a/crates/larp-gpu/src/pipeline/created.rs
++++ b/crates/larp-gpu/src/pipeline/created.rs
+@@ -43,7 +43,7 @@ use std::ffi::{CStr, CString};
+ use std::fs::{File, OpenOptions};
+ use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+ use std::path::Path;
+-use std::sync::{Arc, Mutex};
++use std::sync::{Arc, Mutex, TryLockError};
+ 
+ use windows::Win32::Graphics::Direct3D12::*;
+ 
+@@ -228,6 +228,7 @@ pub(crate) fn waiting() -> bool {
+ /// records, the hashes of the stored containers, each file's length up to
+ /// its last whole record, the pipelines with a quad mask variant, and the
+ /// graphics pipelines draws asked for.
++#[cfg_attr(test, derive(PartialEq, Debug))]
+ struct Disk {
+     keys: HashSet<String>,
+     whole: u64,
+@@ -236,17 +237,98 @@ struct Disk {
+     quads: HashSet<String>,
+     drawn: HashSet<String>,
+     drawn_whole: u64,
++    /// Seeded ([`Disk::seeded`]) and not yet checked against the files by
++    /// a save ([`Disk::still_seeded`]): the content fingerprints as the seed read them.
++    seed: Option<SeedFingerprints>,
+ }
+ 
+ static DISK: Mutex<Option<Disk>> = Mutex::new(None);
+ 
++/// A catalog file as it was read, to tell later whether it still holds the
++/// exact same bytes without re-parsing its records: missing, or its length
++/// and BLAKE3 content hash ([`read_fingerprinted`]). Using a content digest
++/// instead of filesystem metadata avoids timestamp-resolution and delayed-
++/// write-time holes (such as FAT's 2 s granularity or same-length in-place
++/// overwrites with an unchanged mtime).
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum FileFingerprint {
++    Missing,
++    Present { len: u64, hash: blake3::Hash },
++}
++
++impl FileFingerprint {
++    /// Whether the file at `path` still matches `self` and ends at `whole`
++    /// (no torn trailing bytes). Checks length before streaming the digest so
++    /// grown, truncated, missing, or torn files reject without hashing.
++    fn matches_at(self, path: &Path, whole: u64) -> bool {
++        match self {
++            Self::Missing => {
++                whole == 0 && matches!(File::open(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
++            }
++            Self::Present { len, hash } => {
++                if len != whole {
++                    return false;
++                }
++                let Ok(file) = File::open(path) else { return false };
++                if file.metadata().ok().map(|meta| meta.len()) != Some(len) {
++                    return false;
++                }
++                let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
++                let mut hasher = blake3::Hasher::new();
++                let mut read_len = 0u64;
++                loop {
++                    let chunk = match reader.fill_buf() {
++                        Ok([]) => break,
++                        Ok(chunk) => chunk,
++                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
++                        Err(_) => return false,
++                    };
++                    let n = chunk.len();
++                    read_len = read_len.saturating_add(n as u64);
++                    if read_len > len {
++                        return false;
++                    }
++                    hasher.update(chunk);
++                    reader.consume(n);
++                }
++                read_len == len && hasher.finalize() == hash
++            }
++        }
++    }
++}
++
++/// Content fingerprints of the list and shader store as the listed thread
++/// read them ([`read_listed`]).
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++struct SeedFingerprints {
++    list: FileFingerprint,
++    shaders: FileFingerprint,
++}
++
++impl Default for SeedFingerprints {
++    fn default() -> Self {
++        Self { list: FileFingerprint::Missing, shaders: FileFingerprint::Missing }
++    }
++}
++
++/// The file's bytes and its content fingerprint from one open file: empty and
++/// [`FileFingerprint::Missing`] for a missing file, any other error returned.
++fn read_fingerprinted(path: &Path) -> io::Result<(Vec<u8>, FileFingerprint)> {
++    let mut file = match File::open(path) {
++        Ok(file) => file,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), FileFingerprint::Missing)),
++        Err(error) => return Err(error),
++    };
++    let cap = file.metadata().ok().and_then(|meta| usize::try_from(meta.len()).ok()).unwrap_or(0);
++    let mut bytes = Vec::with_capacity(cap);
++    file.read_to_end(&mut bytes)?;
++    let fingerprint = FileFingerprint::Present { len: bytes.len() as u64, hash: blake3::hash(&bytes) };
++    Ok((bytes, fingerprint))
++}
++
+ impl Disk {
+     fn read(dir: &Path) -> io::Result<Self> {
+-        let bytes = match std::fs::read(dir.join(FILE)) {
+-            Ok(bytes) => bytes,
+-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+-            Err(error) => return Err(error),
+-        };
++        let bytes = list_bytes_in(dir)?;
+         let mut keys = HashSet::new();
+         let mut states = GraphicsStates::default();
+         let whole = visit_listed(&bytes, |record| {
+@@ -264,9 +346,22 @@ impl Disk {
+             // Index drawn keys on their first save, independently of the shader catalog.
+             drawn: HashSet::new(),
+             drawn_whole: 0,
++            seed: None,
+         })
+     }
+ 
++    /// Whether the list and the shader store still hold the exact bytes a seed
++    /// read ([`Disk::seeded`]) and end at their last whole record (no torn
++    /// record follows). Replaced or rewritten since (even with equal length
++    /// and unchanged timestamp), appended to by another larp instance sharing
++    /// the cache folder, or unreadable: changed. True for an index not seeded,
++    /// or checked already.
++    fn still_seeded(&self, dir: &Path) -> bool {
++        let Some(seed) = self.seed else { return true };
++        seed.list.matches_at(&dir.join(FILE), self.whole)
++            && seed.shaders.matches_at(&dir.join(SHADERS_FILE), self.shaders_whole)
++    }
++
+     fn append_drawn(&mut self, path: &Path, pending: &mut Vec<String>) -> io::Result<()> {
+         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+         // A failed write can leave whole keys before a torn one. Re-index on the
+@@ -296,6 +391,69 @@ impl Disk {
+         self.drawn_whole += batch.len() as u64;
+         Ok(())
+     }
++
++    /// The files as [`Disk::read`] would know them, from what the listed
++    /// thread read of them already (`make::listed`): the list's keys and
++    /// boundary, the stored containers' hashes and boundary. The quad mask
++    /// file is read here; an error other than a missing file is returned, so
++    /// that the first save reads everything itself.
++    ///
++    /// The boundaries are those of the files when the listed thread read
++    /// them at the start, not when the first save runs. A save writes at its
++    /// boundary (`open_at`, `set_len`) and leaves out what the index holds,
++    /// so the first save checks the files against what the listed thread
++    /// read ([`Disk::still_seeded`]) and reads them again if either changed:
++    /// records another larp instance sharing the cache folder appended since
++    /// the start are kept, and a file replaced since is indexed anew, as
++    /// without a seed. Two instances writing one cache folder at once can
++    /// still lose each other's appends after that, as they could before
++    /// seeding.
++    fn seeded(dir: &Path, read: ListedRead) -> io::Result<Self> {
++        let ListedRead { keys, whole, shaders, shaders_whole, fingerprints, without_shader: _ } = read;
++        Ok(Self {
++            keys,
++            whole,
++            shaders,
++            shaders_whole,
++            quads: try_read_key_file(dir, QUADS_FILE)?,
++            // As in `Disk::read`: the first save indexes the drawn keys,
++            // and repairs a torn drawn file then (#1313).
++            drawn: HashSet::new(),
++            drawn_whole: 0,
++            seed: Some(fingerprints),
++        })
++    }
++}
++
++/// Hands the first save what the listed thread read of the files
++/// (`make::listed`), so that the blobs' writer does not read and key them
++/// again. Only into an empty index: one a save read already is newer, and
++/// one being read (the lock taken) is left to that reading. Without a cache
++/// folder, or if a key file does not read, nothing is seeded and the first
++/// save reads the files as before. Seeding takes the files' boundaries at
++/// the start rather than at the first save ([`Disk::seeded`] on what that
++/// means, and how the first save checks them).
++pub(crate) fn seed(read: ListedRead) -> bool {
++    let Some(dir) = super::blobs::dir() else { return false };
++    seed_into(&DISK, dir, read)
++}
++
++fn seed_into(disk: &Mutex<Option<Disk>>, dir: &Path, read: ListedRead) -> bool {
++    let mut guard = match disk.try_lock() {
++        Ok(guard) => guard,
++        Err(TryLockError::Poisoned(e)) => e.into_inner(),
++        Err(TryLockError::WouldBlock) => return false,
++    };
++    if guard.is_some() {
++        return false;
++    }
++    match Disk::seeded(dir, read) {
++        Ok(seeded) => {
++            *guard = Some(seeded);
++            true
++        }
++        Err(_) => false,
++    }
+ }
+ 
+ fn open_at(path: &Path, whole: u64) -> io::Result<File> {
+@@ -388,6 +546,16 @@ fn save_to(
+             noted.fresh_drawn.extend(new_drawn);
+         }
+     };
++    // A seed's boundaries and hashes are the files' at the start: read the
++    // files instead if they changed since, rather than cut what another
++    // instance appended off at them, or leave out what a replaced file no
++    // longer holds ([`Disk::seeded`]).
++    if disk.as_ref().is_some_and(|seeded| !seeded.still_seeded(dir)) {
++        *disk = None;
++    }
++    if let Some(seeded) = disk.as_mut() {
++        seeded.seed = None;
++    }
+     let disk = match disk {
+         Some(disk) => disk,
+         slot => match Disk::read(dir) {
+@@ -522,12 +690,26 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
+     whole as u64
+ }
+ 
+-pub(crate) fn container_bytes() -> Vec<u8> {
+-    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(SHADERS_FILE)).ok()).unwrap_or_default()
++/// The file's bytes; none for a missing file, any other error returned.
++fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
++    match std::fs::read(path) {
++        Ok(bytes) => Ok(bytes),
++        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
++        Err(error) => Err(error),
++    }
++}
++
++/// The stored containers: empty without a file; an error other than a
++/// missing file is returned.
++#[cfg(test)]
++fn container_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
++    read_or_empty(&dir.join(SHADERS_FILE))
+ }
+ 
+-pub(crate) fn list_bytes() -> Vec<u8> {
+-    super::blobs::dir().and_then(|dir| std::fs::read(dir.join(FILE)).ok()).unwrap_or_default()
++/// The list of saved creations: empty without a file; an error other than a
++/// missing file is returned.
++fn list_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
++    read_or_empty(&dir.join(FILE))
+ }
+ 
+ /// First 8 bytes of a BLAKE3 digest as big-endian `u64`, matching the 16
+@@ -553,12 +735,19 @@ fn hex_u64(v: u64) -> [u8; 16] {
+ pub(crate) struct ListedShaders<'a>(HashMap<u64, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
+ 
+ impl<'a> ListedShaders<'a> {
+-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
++    /// The index, and the file's length up to its last whole record: the
++    /// same keys and boundary as `shader_index` reads.
++    pub(crate) fn new(bytes: &'a [u8]) -> (Self, u64) {
+         let mut entries = HashMap::new();
+-        visit_shaders(bytes, |full, container| {
++        let whole = visit_shaders(bytes, |full, container| {
+             entries.insert(short_hash(full), (full, container, None));
+         });
+-        Self(entries)
++        (Self(entries), whole)
++    }
++
++    /// The hashes of the stored containers, as `shader_index` has them.
++    pub(crate) fn hashes(&self) -> HashSet<String> {
++        self.0.values().map(|(full, _, _)| full.to_hex()[..16].to_owned()).collect()
+     }
+ 
+     pub(crate) fn resolve(&mut self, stage: &'static str, short: u64) -> Option<Arc<Shader>> {
+@@ -661,8 +850,17 @@ fn drawn_index(bytes: &[u8]) -> (HashSet<String>, usize) {
+ }
+ 
+ fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {
+-    let listed = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+-    listed.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
++    try_read_key_file(dir, file).unwrap_or_default()
++}
++
++/// [`read_key_file`], with an error other than a missing file returned.
++fn try_read_key_file(dir: &Path, file: &str) -> io::Result<HashSet<String>> {
++    let listed = match std::fs::read_to_string(dir.join(file)) {
++        Ok(listed) => listed,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
++        Err(error) => return Err(error),
++    };
++    Ok(listed.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
+ }
+ 
+ /// One creation read back from the file, borrowing its raw subobject bytes
+@@ -840,6 +1038,48 @@ pub(crate) fn visit_listed<'a>(bytes: &'a [u8], mut visit: impl FnMut(Listed<'a>
+     whole as u64
+ }
+ 
++/// What [`read_listed`] read of the files: the first save's index, keyed as
++/// [`Disk::read`] keys it ([`seed`]), and the records naming a shader the store lacks.
++pub(crate) struct ListedRead {
++    keys: HashSet<String>,
++    whole: u64,
++    shaders: HashSet<String>,
++    shaders_whole: u64,
++    /// Content fingerprints of the files as read, for the first save to verify ([`Disk::still_seeded`]).
++    fingerprints: SeedFingerprints,
++    pub(crate) without_shader: u64,
++}
++
++/// Reads the stored containers and the list in `dir`, hands each record whose
++/// shaders all resolve to `hand` as a `Pending`, and keys every record for the
++/// first save. An error other than a missing file is returned.
++pub(crate) fn read_listed(
++    dir: &Path,
++    mut hand: impl FnMut(super::make::Pending) -> Arc<super::make::Pending>,
++) -> io::Result<ListedRead> {
++    let (bytes, shaders_fingerprint) = read_fingerprinted(&dir.join(SHADERS_FILE))?;
++    let (mut stored, shaders_whole) = ListedShaders::new(&bytes);
++    let (list, list_fingerprint) = read_fingerprinted(&dir.join(FILE))?;
++    let mut states = GraphicsStates::default();
++    let (mut keys, mut without_shader) = (HashSet::new(), 0);
++    let whole = visit_listed(&list, |listed| {
++        let shaders: Option<Vec<Arc<Shader>>> =
++            listed.shaders().iter().map(|&(stage, hash)| stored.resolve(stage, hash)).collect();
++        let (graphics, described) = listed.graphics_cached(&mut states);
++        let Some(shaders) = shaders else {
++            keys.insert(listed.key_with(described));
++            without_shader += 1;
++            return;
++        };
++        // A container first resolved under another stage keeps that stage.
++        let same = shaders.iter().zip(listed.shaders()).all(|(s, &(stage, _))| s.stage == stage);
++        let p = hand(super::make::Pending::new_described(shaders, graphics, described));
++        keys.insert(if same { p.key().to_owned() } else { listed.key_with(described) });
++    });
++    let fingerprints = SeedFingerprints { list: list_fingerprint, shaders: shaders_fingerprint };
++    Ok(ListedRead { keys, whole, shaders: stored.hashes(), shaders_whole, fingerprints, without_shader })
++}
++
+ #[cfg(test)]
+ fn parse(bytes: &[u8]) -> (Vec<Listed<'_>>, u64) {
+     let mut records = Vec::new();
+@@ -938,7 +1178,9 @@ mod tests {
+         assert_eq!(visit_shaders(&file, |_, _| count += 1), whole as u64);
+         assert_eq!(count, 1);
+         let live = super::super::shader("pixel", data);
+-        let mut stored = ListedShaders::new(&file);
++        let (mut stored, stored_whole) = ListedShaders::new(&file);
++        assert_eq!(stored_whole, whole as u64);
++        assert_eq!(stored.hashes(), HashSet::from([live.hash.clone()]));
+         assert!(stored.resolve("pixel", short_hash(blake3::hash(b"absent"))).is_none());
+         assert!(stored.resolve_hex("pixel", "not in the file").is_none());
+         for _ in 0..2 { assert!(Arc::ptr_eq(&live, &stored.resolve_hex("pixel", &live.hash).unwrap())); }
+@@ -1167,7 +1409,7 @@ mod tests {
+ 
+         let (priv_before, ws_before) = mem_mib();
+         let began = Instant::now();
+-        let mut stored = ListedShaders::new(&shader_bytes);
++        let (mut stored, _) = ListedShaders::new(&shader_bytes);
+         let mut states = GraphicsStates::default();
+         let mut shared: HashMap<String, Arc<super::super::make::Pending>> = HashMap::new();
+         let mut digest = blake3::Hasher::new();
+@@ -1214,7 +1456,7 @@ mod tests {
+         let mut expected = None;
+         for fast in [false, true, true, false] {
+             let began = Instant::now();
+-            let mut stored = ListedShaders::new(&bytes);
++            let (mut stored, _) = ListedShaders::new(&bytes);
+             let mut used = 0;
+             let mut fingerprint = blake3::Hasher::new();
+             for r in &recipes {
+@@ -1232,3 +1474,283 @@ mod tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod seed_tests {
++    use super::*;
++
++    fn temp_dir(tag: &str) -> std::path::PathBuf {
++        // As `TestDir` (#1783): the count keeps two folders made in one
++        // clock tick on other threads apart.
++        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++        let seq = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        let dir = std::env::temp_dir().join(format!(
++            "larp-seed-{tag}-{}-{}-{seq}",
++            std::process::id(),
++            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
++        ));
++        std::fs::create_dir_all(&dir).unwrap();
++        dir
++    }
++
++    fn stored_short(container: &[u8]) -> u64 {
++        u64::from_str_radix(&blake3::hash(container).to_hex()[..16], 16).unwrap()
++    }
++
++    /// A record body: its shaders by stage number and hash, then a stream
++    /// with no subobjects (`stream`) or no stream.
++    fn body(shaders: &[(u8, u64)], stream: bool) -> Vec<u8> {
++        let mut body = vec![shaders.len() as u8];
++        for (stage, hash) in shaders {
++            body.push(*stage);
++            body.extend_from_slice(&hash.to_le_bytes());
++        }
++        body.push(u8::from(stream));
++        body
++    }
++
++    fn file_of(tag: &[u8; 8], bodies: &[&[u8]], torn: Option<(u32, &[u8])>) -> Vec<u8> {
++        let mut file = tag.to_vec();
++        for body in bodies {
++            file.extend_from_slice(&(body.len() as u32).to_le_bytes());
++            file.extend_from_slice(body);
++        }
++        if let Some((len, part)) = torn {
++            file.extend_from_slice(&len.to_le_bytes());
++            file.extend_from_slice(part);
++        }
++        file
++    }
++
++    /// What `make::listed` reads and hands to [`seed`], into `disk`, through
++    /// the same [`read_listed`].
++    fn seed_like_listed(dir: &Path, disk: &Mutex<Option<Disk>>) -> io::Result<bool> {
++        Ok(seed_into(disk, dir, read_listed(dir, Arc::new)?))
++    }
++
++    fn write_catalog(dir: &Path, key_files: bool) {
++        let (c1, c2) = (b"first stored container".as_slice(), b"second stored container".as_slice());
++        let (h1, h2) = (stored_short(c1), stored_short(c2));
++        let unstored = stored_short(b"never stored");
++        let a = body(&[(1, h1)], false);
++        let b = body(&[(0, h2), (1, h1)], true);
++        // A record naming a shader the store lacks: still listed (its key
++        // counts), though the listed thread cannot queue it.
++        let c = body(&[(0, unstored)], false);
++        // `h1` again, now under stage 0 after `a` resolved it under stage 1:
++        // the resolved shader keeps stage 1, so the record keeps its own key.
++        let d = body(&[(0, h1)], false);
++        let list = file_of(TAG, &[&a, &b, &c, &d], Some((64, &[1, 2, 3])));
++        std::fs::write(dir.join(FILE), list).unwrap();
++        let shaders = file_of(SHADERS_TAG, &[c1, c2], Some((100, &[9, 9, 9])));
++        std::fs::write(dir.join(SHADERS_FILE), shaders).unwrap();
++        if key_files {
++            std::fs::write(dir.join(QUADS_FILE), "q1\n\nq2\n").unwrap();
++            std::fs::write(dir.join(DRAWN_FILE), "d1\n").unwrap();
++        }
++    }
++
++    #[test]
++    fn a_seeded_index_equals_the_one_a_save_reads() {
++        let cases: [(&str, fn(&Path)); 4] = [
++            ("full", |dir| write_catalog(dir, true)),
++            ("no-key-files", |dir| write_catalog(dir, false)),
++            ("wrong-tags", |dir| {
++                std::fs::write(dir.join(FILE), b"NOTATAG1\x02\x00\x00\x00\x00\x00").unwrap();
++                std::fs::write(dir.join(SHADERS_FILE), b"NOTATAG1\x01\x00\x00\x00\x07").unwrap();
++                std::fs::write(dir.join(QUADS_FILE), "q\n").unwrap();
++            }),
++            ("empty", |_| {}),
++        ];
++        for (name, setup) in cases {
++            let dir = temp_dir(name);
++            setup(&dir);
++            let disk = Mutex::new(None);
++            assert!(seed_like_listed(&dir, &disk).unwrap(), "{name}: seeded");
++            let seeded = disk.into_inner().unwrap().unwrap();
++            // Left for the first save to check against the files, which
++            // are as the seed read them.
++            let fingerprints = seeded.seed.unwrap_or_else(|| panic!("{name}: not left to check"));
++            let expect_missing = name == "empty";
++            assert_eq!(fingerprints.list == FileFingerprint::Missing, expect_missing, "{name}: {fingerprints:?}");
++            assert_eq!(fingerprints.shaders == FileFingerprint::Missing, expect_missing, "{name}: {fingerprints:?}");
++            // Trusted only where no torn record or unknown tag follows the
++            // last whole record: elsewhere the first save reads and repairs.
++            assert_eq!(seeded.still_seeded(&dir), name == "empty", "{name}");
++            // Every other field as a save reads it.
++            let seeded = Disk { seed: None, ..seeded };
++            let read = Disk::read(&dir).unwrap();
++            assert_eq!(seeded, read, "{name}");
++            if name == "full" {
++                // Four: `d` keyed by the pending pipeline (stage 1) would be `a`'s.
++                assert_eq!(seeded.keys.len(), 4);
++                assert_eq!(seeded.shaders.len(), 2);
++                assert!(seeded.whole > TAG.len() as u64);
++                assert_eq!(seeded.quads.len(), 2);
++                // The drawn file is left to the first save, as `Disk::read` does (#1313).
++                assert_eq!((seeded.drawn.len(), seeded.drawn_whole), (0, 0));
++            }
++            if name == "wrong-tags" || name == "empty" {
++                assert_eq!((seeded.whole, seeded.shaders_whole), (0, 0));
++            }
++            let _ = std::fs::remove_dir_all(&dir);
++        }
++    }
++
++    /// Another larp instance sharing the cache folder appends between this
++    /// one's start (the seed) and its first save: the save keeps those
++    /// records, as one that read the files itself would.
++    #[test]
++    fn a_first_save_keeps_records_appended_since_the_seed() {
++        let (ours, theirs, mine) = (body(&[(1, 1)], false), body(&[(1, 2)], false), body(&[(1, 3)], false));
++        let noted_mine = || Mutex::new(Some(Noted { fresh: vec![("mine".to_owned(), mine.clone())], ..Noted::default() }));
++        for grown in [false, true] {
++            let dir = temp_dir(if grown { "grown" } else { "unchanged" });
++            std::fs::write(dir.join(FILE), file_of(TAG, &[&ours], None)).unwrap();
++            let seed = Mutex::new(None);
++            assert!(seed_like_listed(&dir, &seed).unwrap());
++            let mut disk = seed.into_inner().unwrap();
++            let before: &[&[u8]] = if grown {
++                std::fs::write(dir.join(FILE), file_of(TAG, &[&ours, &theirs], None)).unwrap();
++                &[&ours, &theirs]
++            } else {
++                &[&ours]
++            };
++            assert!(matches!(save_to(&dir, &mut disk, &noted_mine(), append_shaders), Some(Ok((1, _)))), "{grown}");
++            let after: Vec<&[u8]> = before.iter().copied().chain([mine.as_slice()]).collect();
++            assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), file_of(TAG, &after, None), "{grown}");
++            let disk = disk.unwrap();
++            assert!(disk.seed.is_none(), "{grown}: checked once");
++            assert_eq!(disk.keys.len(), after.len(), "{grown}");
++            let _ = std::fs::remove_dir_all(&dir);
++        }
++    }
++
++    /// Another program replaces the shader store between the seed and the
++    /// first save with one exactly as long but holding other containers: the
++    /// save must not trust the seed's hashes, or it leaves out a container
++    /// the list it appends to names. Covers replacement by rename, in-place
++    /// rewrite with a later timestamp, and in-place rewrite with the exact
++    /// same timestamp (e.g. FAT 2 s granularity or unclosed writer handles).
++    #[test]
++    fn a_first_save_rereads_when_a_file_is_replaced_with_same_length_contents() {
++        let a = super::super::shader("pixel", b"stored shader container A");
++        let b = super::super::shader("pixel", b"stored shader container B");
++        assert_eq!(a.container.len(), b.container.len());
++        assert_ne!(a.hash, b.hash);
++        for mode in ["renamed", "in-place", "in-place-same-mtime"] {
++            let dir = temp_dir(&format!("replaced-{mode}"));
++            let path = dir.join(SHADERS_FILE);
++            let seeded = file_of(SHADERS_TAG, &[&a.container], None);
++            std::fs::write(&path, &seeded).unwrap();
++            let seed = Mutex::new(None);
++            assert!(seed_like_listed(&dir, &seed).unwrap());
++            let mut disk = seed.into_inner().unwrap();
++            assert!(disk.as_ref().unwrap().shaders.contains(&a.hash));
++            // Untouched, the seed is trusted.
++            assert!(disk.as_ref().unwrap().still_seeded(&dir), "mode={mode}");
++
++            let replaced = file_of(SHADERS_TAG, &[&b.container], None);
++            assert_eq!(replaced.len(), seeded.len());
++            match mode {
++                "renamed" => {
++                    let staged = dir.join("staged.bin");
++                    std::fs::write(&staged, &replaced).unwrap();
++                    std::fs::rename(&staged, &path).unwrap();
++                }
++                "in-place" => {
++                    let then = std::fs::metadata(&path).unwrap().modified().unwrap();
++                    let mut file = OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
++                    file.write_all(&replaced).unwrap();
++                    file.set_modified(then + std::time::Duration::from_secs(2)).unwrap();
++                }
++                "in-place-same-mtime" => {
++                    let then = std::fs::metadata(&path).unwrap().modified().unwrap();
++                    let mut file = OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
++                    file.write_all(&replaced).unwrap();
++                    file.set_modified(then).unwrap();
++                    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), then);
++                }
++                _ => unreachable!(),
++            }
++            assert_eq!(std::fs::metadata(&path).unwrap().len(), seeded.len() as u64);
++            assert!(!disk.as_ref().unwrap().still_seeded(&dir), "mode={mode}: replacement seen");
++
++            let noted = Mutex::new(Some(Noted::default()));
++            let mut record = Record::new(false);
++            record.shader(&a);
++            let key = super::super::make::key_of(std::iter::once((a.stage, a.hash.as_str())), None);
++            noted.lock().unwrap().as_mut().unwrap().note(&key, &record, std::slice::from_ref(&a));
++            assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((1, 1)))), "mode={mode}");
++
++            let mut stored = Vec::new();
++            visit_shaders(&std::fs::read(&path).unwrap(), |_, body| stored.push(body.to_vec()));
++            assert_eq!(stored, [b.container.clone(), a.container.clone()], "mode={mode}: A written again");
++            let _ = std::fs::remove_dir_all(&dir);
++        }
++    }
++
++    #[test]
++    fn an_unreadable_file_is_an_error_and_seeds_nothing() {
++        // A folder where a file belongs: not a missing file, an error.
++        let dir = temp_dir("unreadable-list");
++        std::fs::create_dir_all(dir.join(FILE)).unwrap();
++        assert!(list_bytes_in(&dir).is_err());
++        assert!(Disk::read(&dir).is_err());
++        let disk = Mutex::new(None);
++        assert!(seed_like_listed(&dir, &disk).is_err());
++        assert!(disk.lock().unwrap().is_none());
++        let _ = std::fs::remove_dir_all(&dir);
++
++        let dir = temp_dir("unreadable-shaders");
++        std::fs::create_dir_all(dir.join(SHADERS_FILE)).unwrap();
++        assert!(container_bytes_in(&dir).is_err());
++        assert!(seed_like_listed(&dir, &disk).is_err());
++        assert!(disk.lock().unwrap().is_none());
++        let _ = std::fs::remove_dir_all(&dir);
++
++        // A key file that does not read: no seed, the save reads it all.
++        let dir = temp_dir("unreadable-quads");
++        write_catalog(&dir, false);
++        std::fs::create_dir_all(dir.join(QUADS_FILE)).unwrap();
++        assert!(!seed_like_listed(&dir, &disk).unwrap());
++        assert!(disk.lock().unwrap().is_none());
++        let _ = std::fs::remove_dir_all(&dir);
++
++        // Missing files are no error: nothing listed, nothing stored.
++        let dir = temp_dir("missing");
++        assert_eq!(container_bytes_in(&dir).unwrap(), Vec::<u8>::new());
++        assert_eq!(list_bytes_in(&dir).unwrap(), Vec::<u8>::new());
++        assert_eq!(visit_listed(&list_bytes_in(&dir).unwrap(), |_| panic!("no record")), 0);
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn a_seed_never_replaces_an_index_or_waits_for_one() {
++        let dir = temp_dir("present");
++        write_catalog(&dir, true);
++        let existing = Disk::read(&dir).unwrap();
++        let disk = Mutex::new(Some(Disk::read(&dir).unwrap()));
++        let other = || {
++            let other = HashSet::from(["other".to_owned()]);
++            ListedRead {
++                keys: other.clone(),
++                whole: 1,
++                shaders: other,
++                shaders_whole: 1,
++                fingerprints: SeedFingerprints::default(),
++                without_shader: 0,
++            }
++        };
++        assert!(!seed_into(&disk, &dir, other()));
++        assert_eq!(disk.lock().unwrap().as_ref(), Some(&existing));
++
++        // Held by a save reading the files: left to it.
++        let empty = Mutex::new(None);
++        let held = empty.lock().unwrap();
++        assert!(!seed_into(&empty, &dir, other()));
++        drop(held);
++        assert!(empty.lock().unwrap().is_none());
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index fb4723d..9cd5a02 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -5,8 +5,9 @@
+ //! user data, root views for the title's root views, static samplers for
+ //! the immediate samplers, and directly indexed heaps.
+ 
++use std::collections::HashMap;
+ use std::ffi::{CStr, CString};
+-use std::sync::Arc;
++use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+ 
+ use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+ use windows::Win32::Graphics::Direct3D::ID3DBlob;
+@@ -848,6 +849,9 @@ impl HostPipeline {
+                 },
+             )
+         };
++        // The same code as bytes for the pipeline's name on disk, borrowed
++        // (a stage's DXIL runs to hundreds of kilobytes).
++        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+         if compute.is_some() {
+             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                 // SAFETY: a borrowed pointer the description never releases.
+@@ -855,7 +859,7 @@ impl HostPipeline {
+                 CS: code(0),
+                 ..Default::default()
+             };
+-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
++            let name = super::blobs::name("compute", &root_blob, &[dxil(0)], "");
+             // Before the host compiles it: a crash in the driver's compiler
+             // leaves this line without the "made" line after it.
+             tracing::trace!(?shaders, "host pipeline: creating");
+@@ -919,12 +923,7 @@ impl HostPipeline {
+         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+         if mesh.is_some() {
+             // "triangles": the stream names its topology (`mesh_pipeline`).
+-            let name = super::blobs::name(
+-                "mesh triangles",
+-                &root_blob,
+-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+-                &state,
+-            );
++            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+             // Before the host compiles it: a crash in the driver's compiler
+             // leaves this line without the "made" line after it.
+             tracing::trace!(?shaders, "host pipeline: creating");
+@@ -1006,18 +1005,8 @@ impl HostPipeline {
+         // A pipeline with the geometry stage has a name of its own on
+         // disk; the others keep theirs.
+         let name = |gs: Option<&Vec<u8>>| match gs {
+-            Some(gs) => super::blobs::name(
+-                "graphics rectangles",
+-                &root_blob,
+-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+-                &state,
+-            ),
+-            None => super::blobs::name(
+-                "graphics",
+-                &root_blob,
+-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+-                &state,
+-            ),
++            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
++            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
+         };
+         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
+             if depth_bounds {
+@@ -1168,7 +1157,14 @@ fn stream_pipeline<S>(
+         SizeInBytes: size_of::<S>(),
+         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
+     };
+-    let device = device.cast::<ID3D12Device2>()?;
++    let cast;
++    let device = match device2(device) {
++        Some(device) => device,
++        None => {
++            cast = device.cast::<ID3D12Device2>()?;
++            &cast
++        }
++    };
+     super::blobs::pipeline(
+         name,
+         kind,
+@@ -1193,6 +1189,24 @@ fn stream_pipeline<S>(
+     )
+ }
+ 
++/// The host device's `ID3D12Device2`, asked of it once rather than at each
++/// stream pipeline (mesh pipelines and those with the depth bounds test).
++/// Shared between threads: D3D12 devices are free-threaded (as `make`'s
++/// `Pending` relies on), and the binding marks the interface `Send + Sync`.
++struct Device2(ID3D12Device2);
++
++/// The `ID3D12Device2` of `device` if it is the device the first stream
++/// pipeline was made on and has one; `None` for any other (a test's second
++/// device), whose caller asks it afresh. The kept interface holds a
++/// reference on that device, so its address is never reused by another.
++fn device2(device: &ID3D12Device) -> Option<&'static ID3D12Device2> {
++    use windows::core::Interface;
++    static DEVICE2: OnceLock<(usize, Option<Device2>)> = OnceLock::new();
++    let raw = device.as_raw() as usize;
++    let (saved, device2) = DEVICE2.get_or_init(|| (raw, device.cast::<ID3D12Device2>().ok().map(Device2)));
++    if *saved == raw { device2.as_ref().map(|d| &d.0) } else { None }
++}
++
+ /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
+ /// has no field for `DepthBoundsTestEnable`, so it is created and loaded as a
+ /// pipeline-state stream with `DEPTH_STENCIL1`.
+@@ -1330,13 +1344,11 @@ fn mesh_pipeline(
+     }
+ }
+ 
+-/// The bytes of shader code (none for an absent stage).
+-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
+-    if code.pShaderBytecode.is_null() {
+-        return Vec::new();
+-    }
+-    // SAFETY: a translation's own bytes, alive while its shader is.
+-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
++/// The bytes of a stage's shader code, borrowed from its translation (none
++/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
++/// description at.
++fn code_slice(t: Option<&Translated>) -> &[u8] {
++    t.map_or(&[], |t| &t.host.dxil[..])
+ }
+ 
+ fn root_signature(
+@@ -1382,7 +1394,154 @@ fn root_signature(
+         let blob = blob.ok_or_else(windows::core::Error::empty)?;
+         let bytes =
+             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
++        Ok((cached_root(device, bytes)?, bytes.to_vec()))
++    }
++}
++
++/// A root signature shared by every host pipeline whose serialized root
++/// signature is the same. Made once, never changed after, and only read:
++/// D3D12 root signatures are free-threaded immutable objects (as `make`'s
++/// `Pending` relies on), and the binding marks the interface `Send + Sync`.
++struct SharedRoot(ID3D12RootSignature);
++
++/// The root signature `device` makes of the serialized `bytes`, made once
++/// per device and bytes: many title pipelines translate to the same few
++/// root signatures, and the host makes each anew otherwise. A failure is
++/// not kept. Keyed by the device's address as well, so a second device (a
++/// test's) never gets the first one's; the host itself makes one device for
++/// the run (`crate::host::host`).
++///
++/// Keying by the raw address is sound although the map holds no reference
++/// to the device itself: every root signature kept under an address is a
++/// child of that device, and a D3D12 device child holds a reference on the
++/// device that made it (`ID3D12DeviceChild::GetDevice` hands it back). The
++/// entries are never removed, so a device with an entry here stays alive
++/// for the process, and its address can never be freed and reused by
++/// another device that would then be served the first one's root signatures.
++fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
++    use windows::core::Interface;
++    type Roots = HashMap<usize, HashMap<Vec<u8>, SharedRoot>>;
++    static ROOTS: LazyLock<RwLock<Roots>> = LazyLock::new(Default::default);
++    let raw = device.as_raw() as usize;
++    if let Some(root) = ROOTS.read().unwrap_or_else(|e| e.into_inner()).get(&raw).and_then(|roots| roots.get(bytes)) {
++        return Ok(root.0.clone());
++    }
++    // Made outside the lock: the driver may take a while.
++    // SAFETY: `bytes` is a whole serialized root signature.
++    let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
++    let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
++    // Another thread may have made the same one meanwhile: every caller
++    // takes the one kept first.
++    let kept = roots.entry(raw).or_default().entry(bytes.to_vec()).or_insert(SharedRoot(made));
++    Ok(kept.0.clone())
++}
++
++#[cfg(test)]
++mod cache_tests {
++    use super::*;
++
++    #[test]
++    fn borrowed_code_names_blobs_as_copied_code_did() {
++        let vs: Vec<u8> = (0..4096u32).map(|i| (i * 31 % 251) as u8).collect();
++        let ps: Vec<u8> = (0..777u32).map(|i| (i * 7 % 13) as u8).collect();
++        // The copies the names were made of before: a stage's bytes out of
++        // its description, none for an absent stage.
++        let copied = |code: Option<&[u8]>| -> Vec<u8> {
++            let desc = code.map_or(D3D12_SHADER_BYTECODE::default(), |c| D3D12_SHADER_BYTECODE {
++                pShaderBytecode: c.as_ptr().cast(),
++                BytecodeLength: c.len(),
++            });
++            if desc.pShaderBytecode.is_null() {
++                return Vec::new();
++            }
++            // SAFETY: points at `code`, alive here.
++            unsafe { std::slice::from_raw_parts(desc.pShaderBytecode.cast::<u8>(), desc.BytecodeLength) }.to_vec()
++        };
++        let root = [9u8, 8, 7];
++        let gs = [5u8; 33];
++        for (kind, code, state) in [
++            ("compute", vec![Some(&vs[..])], ""),
++            ("graphics", vec![Some(&vs[..]), Some(&ps[..])], "state"),
++            ("graphics", vec![Some(&vs[..]), None], "state"),
++            ("mesh triangles", vec![Some(&ps[..]), Some(&vs[..])], "mesh state"),
++        ] {
++            let borrowed: Vec<&[u8]> = code.iter().map(|c| c.unwrap_or(&[])).collect();
++            let copies: Vec<Vec<u8>> = code.iter().map(|&c| copied(c)).collect();
++            let copies: Vec<&[u8]> = copies.iter().map(|c| &c[..]).collect();
++            assert_eq!(
++                super::super::blobs::name(kind, &root, &borrowed, state),
++                super::super::blobs::name(kind, &root, &copies, state),
++                "{kind}"
++            );
++            let mut with_gs = borrowed.clone();
++            with_gs.push(&gs);
++            let mut copies_gs = copies.clone();
++            copies_gs.push(&gs);
++            assert_eq!(
++                super::super::blobs::name(kind, &root, &with_gs, state),
++                super::super::blobs::name(kind, &root, &copies_gs, state),
++            );
++        }
++        assert!(code_slice(None).is_empty());
++    }
++
++    /// A serialized root signature with `constants` root constants.
++    fn serialized_root(constants: u32) -> Vec<u8> {
++        let param = D3D12_ROOT_PARAMETER1 {
++            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++            Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: constants },
++            },
++            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++        };
++        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
++            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
++            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
++                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 1, pParameters: &param, ..Default::default() },
++            },
++        };
++        let mut blob: Option<ID3DBlob> = None;
++        // SAFETY: the description points at `param`, alive here.
++        unsafe {
++            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).expect("serialized");
++            let blob = blob.expect("blob");
++            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
++        }
++    }
++
++    #[test]
++    #[ignore = "requires a D3D12 hardware adapter and WARP"]
++    fn root_signatures_and_device2_are_kept_per_device() {
++        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
++        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
++        use windows::core::Interface;
++        let device = |adapter: Option<&windows::core::IUnknown>| {
++            let mut device: Option<ID3D12Device> = None;
++            // SAFETY: a plain device creation.
++            unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, &mut device) }.expect("device");
++            device.expect("device")
++        };
++        let hardware = device(None);
++        // SAFETY: plain DXGI calls.
++        let warp: IDXGIAdapter = unsafe { CreateDXGIFactory1::<IDXGIFactory4>().expect("factory").EnumWarpAdapter() }
++            .expect("WARP");
++        let warp = device(Some(&warp.cast().expect("IUnknown")));
++        assert_ne!(hardware.as_raw(), warp.as_raw());
++
++        let (four, eight) = (serialized_root(4), serialized_root(8));
++        let a = cached_root(&hardware, &four).expect("made");
++        let b = cached_root(&hardware, &four).expect("kept");
++        assert_eq!(a.as_raw(), b.as_raw(), "one root signature per device and bytes");
++        assert_ne!(a.as_raw(), cached_root(&hardware, &eight).expect("made").as_raw());
++        let w = cached_root(&warp, &four).expect("made on WARP");
++        assert_ne!(a.as_raw(), w.as_raw(), "another device makes its own");
++        assert_eq!(w.as_raw(), cached_root(&warp, &four).expect("kept").as_raw());
++        assert!(cached_root(&hardware, b"not a root signature").is_err());
++        assert!(cached_root(&hardware, b"not a root signature").is_err(), "a failure is not kept");
++
++        let first = device2(&hardware).expect("ID3D12Device2");
++        assert!(std::ptr::eq(first, device2(&hardware).expect("kept")));
++        assert!(device2(&warp).is_none(), "another device asks afresh");
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index a9c5041..af5a584 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -31,7 +31,7 @@
+ //! passes and frames read ([`Pending::lasting`]).
+ 
+ use std::collections::{HashMap, VecDeque};
+-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, OnceLock};
+ use std::time::{Duration, Instant};
+ 
+@@ -43,6 +43,10 @@ pub(crate) struct Pending {
+     shaders: Vec<Arc<Shader>>,
+     pub(crate) graphics: Option<Arc<GraphicsState>>,
+     queue_state: AtomicU8,
++    /// The worker making it now, as its index plus one; 0 while no worker
++    /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
++    /// priority a thread that waits for it raises ([`boost_maker`]).
++    maker: AtomicU32,
+     made: OnceLock<Option<HostPipeline>>,
+     /// What identifies it across runs (shader containers and state).
+     key: String,
+@@ -92,6 +96,7 @@ impl Pending {
+             shaders,
+             graphics,
+             queue_state: AtomicU8::new(NOT_QUEUED),
++            maker: AtomicU32::new(0),
+             made: OnceLock::new(),
+             key,
+             asked: AtomicU64::new(u64::MAX),
+@@ -112,6 +117,7 @@ impl Pending {
+             shaders: base.shaders.clone(),
+             graphics: None,
+             queue_state: AtomicU8::new(NOT_QUEUED),
++            maker: AtomicU32::new(0),
+             made: OnceLock::new(),
+             key: quad_key(&base.key),
+             asked: AtomicU64::new(u64::MAX),
+@@ -187,16 +193,61 @@ impl Pending {
+             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
+         let warming = self.needs_blob_only(keep_resident);
+-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+-        if passed {
+-            if self.release_if_unasked(keep_resident) {
+-                let (lock, done) = &DONE;
+-                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+-                done.notify_all();
+-                return;
+-            }
+-            made = host();
++        // A pipeline made only for its blob, whose blob the warm manifest
++        // names and is on disk, is passed over without being described
++        // (`super::manifest`): no translation, no root signature.
++        let expected = if warming { super::manifest::expected(&self.key) } else { None };
++        let decision = super::manifest::warm_decision(
++            super::manifest::mode(),
++            warming,
++            expected.is_some(),
++            expected.as_deref().is_some_and(super::blobs::on_disk),
++        );
++        let skip = decision == super::manifest::Warm::Skip;
++        let warmed = warm_or_make(
++            skip,
++            || {
++                forget_described();
++                let (made, passed) = super::blobs::unless_on_disk(warming, host);
++                let name = super::blobs::take_last_name();
++                let checked = match (decision, expected.as_deref()) {
++                    (super::manifest::Warm::Verify, Some(expected)) => {
++                        super::manifest::verified(&self.key, expected, name.as_deref())
++                    }
++                    _ => true,
++                };
++                if made.is_some() || passed {
++                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
++                } else if !checked {
++                    super::manifest::forget(&self.key);
++                }
++                (made, passed)
++            },
++            || self.release_if_unasked(keep_resident),
++            || {
++                forget_described();
++                let made = host();
++                if made.is_some() {
++                    let name = super::blobs::take_last_name();
++                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
++                }
++                made
++            },
++        );
++        // Passed over and released: only now is it not made.
++        let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
++        if passed_over {
++            super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+         }
++        if skipped {
++            super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
++        }
++        let Some(made) = warmed else {
++            let (lock, done) = &DONE;
++            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
++            done.notify_all();
++            return;
++        };
+         if made.is_none() || !self.release_if_unasked(keep_resident) {
+             if world && made.is_some() {
+                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
+@@ -427,6 +478,49 @@ fn drawn_before(key: &str) -> bool {
+         .contains(key)
+ }
+ 
++/// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
++/// if it was passed over for its blob and released ([`Pending::release_if_unasked`]).
++///
++/// `skip`: the warm manifest passes it over (`super::manifest::Warm::Skip`)
++/// without describing it; otherwise `describe` makes it, loads it or passes
++/// it over for its blob on disk (`super::blobs::unless_on_disk`), returning
++/// what it made and whether it passed it over. Passed over either way, it is
++/// released only if nothing asked for it meanwhile: the warming decision was
++/// taken before (`Pending::needs_blob_only`), and a draw that asked since
++/// then, under the queue's lock, makes `release` refuse, so the pipeline is
++/// made here (`host`) rather than left unmade for a draw waiting for it.
++fn warm_or_make<T>(
++    skip: bool,
++    describe: impl FnOnce() -> (Option<T>, bool),
++    release: impl FnOnce() -> bool,
++    host: impl FnOnce() -> Option<T>,
++) -> Option<Option<T>> {
++    let (made, passed) = if skip { (None, true) } else { describe() };
++    if !passed {
++        return Some(made);
++    }
++    if release() {
++        return None;
++    }
++    Some(host())
++}
++
++/// Which counters a pipeline [`warm_or_make`] passed over adds to:
++/// `super::blobs::PASSED_OVER`, and `super::manifest::SKIPPED` when the warm
++/// manifest passed it over (`skip`). Neither unless it was `released`: one a
++/// draw asked for meanwhile is made after all, and is counted as made.
++fn passed_over_counted(skip: bool, released: bool) -> (bool, bool) {
++    (released, released && skip)
++}
++
++/// Forgets what this thread's last description left for the warm manifest
++/// (`super::blobs::take_last_name`, `super::samplers::take_run_own`), before
++/// [`Pending::make`] describes a pipeline: what it notes is that pipeline's.
++fn forget_described() {
++    let _ = super::blobs::take_last_name();
++    let _ = super::samplers::take_run_own();
++}
++
+ /// Whether a quad mask variant is kept resident once made: yes, unless the
+ /// Windows commit headroom fell below the drawn-pipeline floor
+ /// ([`refresh_drawn_commit_guard`]), which pauses this retention as it does
+@@ -788,6 +882,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
+         make_here(p);
+     } else {
+         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
++        // A worker took it ([`claim`] saw it taken, and [`Queue::pop`] set
++        // its maker under the same lock): it runs below normal, this thread
++        // does not, so it is raised for as long as it makes it.
++        boost_maker(p);
+         let (lock, done) = &DONE;
+         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+         let mut said = Duration::from_secs(60);
+@@ -1147,17 +1245,28 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
+ static KEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
+ 
+-/// Waits until `p` is made or `left` has passed.
++/// Waits until `p` is made or `left` has passed. At each wake the worker
++/// making it, once one has taken it, is raised to normal priority
++/// ([`boost_maker`]), outside `DONE`'s lock; `made` is looked at under the
++/// lock before each wait, and set before the lock is taken to notify, so no
++/// notification is missed. A pipeline still queued when the wait begins has
++/// no maker to raise, and the next wake may be its own completion: the
++/// worker that takes it raises itself then, the ask being made before
++/// ([`boost_on_pop`]).
+ fn until_made(p: &Pending, left: Duration) {
+     let started = Instant::now();
+     let (lock, done) = &DONE;
+-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+-    while p.made.get().is_none() {
++    loop {
++        boost_maker(p);
++        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
++        if p.made.get().is_some() {
++            break;
++        }
+         let rest = left.saturating_sub(started.elapsed());
+         if rest.is_zero() {
+             break;
+         }
+-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
++        let _ = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner());
+     }
+ }
+ 
+@@ -1342,24 +1451,16 @@ fn listed() {
+     HOLD.store(true, Ordering::Relaxed);
+     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+         let began = Instant::now();
+-        let bytes = super::created::container_bytes();
+-        let mut stored = super::created::ListedShaders::new(&bytes);
+-        let list_bytes = super::created::list_bytes();
+-        let mut states = super::created::GraphicsStates::default();
++        // Before any listed pipeline is queued: those it names are then
++        // passed over undescribed (`Pending::make`).
++        super::manifest::load();
+         let with_variant = super::created::quads();
+-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+-        super::created::visit_listed(&list_bytes, |listed| {
+-            let shaders: Option<Vec<Arc<Shader>>> = listed
+-                .shaders()
+-                .iter()
+-                .map(|&(stage, hash)| stored.resolve(stage, hash))
+-                .collect();
+-            let Some(shaders) = shaders else {
+-                without_shader += 1;
+-                return;
+-            };
+-            let (graphics, described) = listed.graphics_cached(&mut states);
+-            let p = shared(Pending::new_described(shaders, graphics, described));
++        let [mut queued, mut variants] = [0u64; 2];
++        // What is read here is also what the first save of the list needs
++        // of the files (`super::created::seed`), so that the blobs' writer
++        // does not read and key them again; only when both read whole.
++        let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
++            let p = shared(pending);
+             queue(&p);
+             queued += 1;
+             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
+@@ -1381,7 +1482,20 @@ fn listed() {
+                 queue(&shared(Pending::quad_of(&p)));
+                 variants += 1;
+             }
+-        });
++            p
++        }));
++        let without_shader = match read {
++            Some(Ok(read)) => {
++                let n = read.without_shader;
++                super::created::seed(read);
++                n
++            }
++            Some(Err(e)) => {
++                tracing::warn!(error = %e, "pipelines: the listed creations could not be read");
++                0
++            }
++            None => 0,
++        };
+         tracing::info!(
+             listed = queued + without_shader,
+             queued,
+@@ -1551,12 +1665,27 @@ fn progress() {
+                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                     note_hold_ended();
+                     HOLD.store(false, Ordering::Relaxed);
++                    let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
++                    // The `_s` times are thread-seconds summed over every
++                    // thread since the start, as in the "host pipelines: all
++                    // made" line: they run past the wall time with workers
++                    // side by side.
++                    let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
+                     tracing::info!(
+                         made,
+                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
++                        manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
++                        translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
++                        waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
++                        workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
++                        pipeline_queue_peak = HOLD_PEAK.load(Ordering::Relaxed),
++                        blob_writer_queue_peak = super::blobs::queue_peak(),
++                        shader_cache_hits,
++                        shader_cache_misses,
++                        worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
+                         "pipelines: every queued one is made, the title gets its input"
+                     );
+                     if quad_prewarm() {
+@@ -1737,7 +1866,9 @@ impl Queue {
+         Some(prev == NOT_QUEUED)
+     }
+ 
+-    fn pop(&mut self) -> Option<Arc<Pending>> {
++    /// The next pipeline for worker `worker` to make, marked as being made
++    /// by it ([`Pending::maker`]) under the queue's lock.
++    fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+         // A requested entry can have been claimed by a title thread ([`claim`]).
+         let requested = std::iter::from_fn(|| self.requested.pop_front())
+             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+@@ -1752,6 +1883,7 @@ impl Queue {
+                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+             })?;
+         p.queue_state.store(MAKING, Ordering::Relaxed);
++        p.maker.store(worker_id(worker), Ordering::Release);
+         Some(p)
+     }
+ }
+@@ -1775,16 +1907,18 @@ fn start(p: &Arc<Pending>, priority: u8) {
+     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+     if let Some(new) = queue.push(p, priority) {
+         if new {
+-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
++            let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
++            PEAK.fetch_max(waiting, Ordering::Relaxed);
++            HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
+         }
+         AVAILABLE.notify_one();
+     }
+ }
+ 
+-fn next() -> Arc<Pending> {
++fn next(worker: usize) -> Arc<Pending> {
+     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+     loop {
+-        if let Some(p) = queue.pop() {
++        if let Some(p) = queue.pop(worker) {
+             return p;
+         }
+         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+@@ -1916,6 +2050,14 @@ fn workers() -> bool {
+                 builder = builder.stack_size(stack);
+             }
+             let spawned = builder.spawn(move || {
++                    register_worker(i);
++                    // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
++                    // worker past them has its own, which no waiter raises by.
++                    let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
++                    let (lock, mark) = match (PRIORITY_LOCKS.get(i), BOOSTED.get(i)) {
++                        (Some(lock), Some(mark)) => (lock, mark),
++                        _ => (&spare.0, &spare.1),
++                    };
+                     let mut raised: Option<bool> = None;
+                     loop {
+                         if leaves(i, steady, holding_input()) {
+@@ -1923,25 +2065,36 @@ fn workers() -> bool {
+                             return;
+                         }
+                         let asked = Instant::now();
+-                        let p = next();
++                        let p = next(i);
++                        // A draw asked for it before this worker took it: a
++                        // title thread may be waiting for it since it was
++                        // queued, and found no maker to raise then
++                        // ([`until_made`] raises at each wake, and the next
++                        // wake may be this pipeline made). Raised from the
++                        // start, and set back after it ([`after_made`]).
++                        if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
++                            BOOSTS.fetch_add(1, Ordering::Relaxed);
++                        }
+                         // Below the title's own threads (loading, recording),
+                         // but not while it is held at its menu, where it has
+-                        // little to do ([`raise_in_hold`]).
+-                        let raise = raised_now(holding_input(), raise_in_hold());
+-                        if raised != Some(raise) {
+-                            raised = Some(raise);
+-                            // SAFETY: a plain call on our own thread.
+-                            unsafe {
+-                                use windows::Win32::System::Threading::*;
+-                                let priority =
+-                                    if raise { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+-                                let _ = SetThreadPriority(GetCurrentThread(), priority);
+-                            }
+-                        }
++                        // little to do ([`raise_in_hold`]); not over a raise
++                        // a waiter made meanwhile ([`set_own_priority`]).
++                        let want = raised_now(holding_input(), raise_in_hold());
++                        raised = set_own_priority(lock, mark, raised, want, |normal| {
++                            set_own_thread_priority(normal);
++                        });
+                         let began = Instant::now();
+                         BUSY.fetch_add(1, Ordering::Relaxed);
+-                        p.make();
++                        {
++                            // Cleared however `make` ends: no stale maker
++                            // for a waiter to raise.
++                            let _making = Making::new(&p.maker, worker_id(i));
++                            p.make();
++                        }
+                         BUSY.fetch_sub(1, Ordering::Relaxed);
++                        // Raised by a waiter: only the worker sets itself
++                        // back, at its next pipeline ([`after_made`]).
++                        raised = after_made(lock, mark, raised);
+                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+@@ -1982,6 +2135,234 @@ fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
+     holding && raise_in_hold
+ }
+ 
++/// Workers a waiting thread can raise ([`boost_maker`]); any past these
++/// keep their own priority throughout.
++const BOOSTABLE: usize = 64;
++
++/// Each worker's thread, duplicated with only the rights to set and read
++/// its priority ([`register_worker`]); 0 before it starts or if that
++/// failed. Never closed: a waiter may hold one it just read, and a closed
++/// handle's value can be reused for another object; a thread that left
++/// keeps a valid handle its priority calls fail on.
++static WORKER_HANDLES: [AtomicUsize; BOOSTABLE] = [const { AtomicUsize::new(0) }; BOOSTABLE];
++
++/// Boost state per worker in [`BOOSTED`]: unboosted, provisionally
++/// checking ownership under [`PRIORITY_LOCKS`], or raised to normal priority.
++/// Separating `BOOST_CHECKING` from `BOOST_RAISED` keeps `after_made`
++/// lock-free when unboosted without letting a stale waiter's provisional
++/// check make a live waiter (or `boost_on_pop`) skip raising on its
++/// lock-free fast path.
++const BOOST_NONE: u8 = 0;
++const BOOST_CHECKING: u8 = 1;
++const BOOST_RAISED: u8 = 2;
++
++/// Workers raised to normal priority by a thread waiting for the pipeline
++/// they make ([`boost_maker`]), until they set themselves back
++/// ([`after_made`]). Set and cleared only under the worker's lock
++/// ([`PRIORITY_LOCKS`]); read without it only to skip taking it.
++static BOOSTED: [AtomicU8; BOOSTABLE] = [const { AtomicU8::new(BOOST_NONE) }; BOOSTABLE];
++
++/// Taken around each change of worker `i`'s priority and of its mark in
++/// [`BOOSTED`], by the worker and by the threads that raise it: every
++/// priority call on one worker is ordered by it, so a worker never sets
++/// itself back over a raise it has not seen, and a raise never lands after
++/// the worker is done with the pipeline it was for. Not taken by a worker
++/// whose priority stays as it knows it, nor by a waiter that finds it marked.
++static PRIORITY_LOCKS: [Mutex<()>; BOOSTABLE] = [const { Mutex::new(()) }; BOOSTABLE];
++
++/// Worker `i`'s id in [`Pending::maker`]: its index plus one.
++fn worker_id(i: usize) -> u32 {
++    u32::try_from(i + 1).unwrap_or(u32::MAX)
++}
++
++/// Sets the calling worker's own priority: normal, or below normal.
++/// Whether it was set.
++fn set_own_thread_priority(normal: bool) -> bool {
++    use windows_sys::Win32::System::Threading::{
++        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
++    };
++    let priority = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
++    // SAFETY: a plain call on our own thread's pseudo handle.
++    unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
++}
++
++/// Keeps worker `i`'s thread handle for [`boost_maker`] (on the worker's own thread).
++fn register_worker(i: usize) {
++    use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE};
++    use windows_sys::Win32::System::Threading::{
++        GetCurrentProcess, GetCurrentThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
++    };
++    let Some(slot) = WORKER_HANDLES.get(i) else { return };
++    let mut handle: HANDLE = std::ptr::null_mut();
++    // SAFETY: duplicates this thread's pseudo handle into a real one, for
++    // this process, with no options.
++    let duplicated = unsafe {
++        DuplicateHandle(
++            GetCurrentProcess(),
++            GetCurrentThread(),
++            GetCurrentProcess(),
++            &mut handle,
++            THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
++            0,
++            0,
++        )
++    } != 0;
++    if duplicated {
++        slot.store(handle as usize, Ordering::Release);
++    } else {
++        tracing::debug!(worker = i, "host pipeline workers: no handle to raise one by, waits on it are not boosted");
++    }
++}
++
++/// The worker a thread waiting for a pipeline raises: the one making it
++/// (`maker`, its index plus one, [`Pending::maker`]), unless it is made or
++/// past [`BOOSTABLE`].
++fn boost_target(maker: u32, made: bool) -> Option<usize> {
++    let i = usize::try_from(maker).ok()?.checked_sub(1)?;
++    (!made && i < BOOSTABLE).then_some(i)
++}
++
++/// Raises a worker (`raise`) and marks it raised (`mark`), under its lock
++/// (`lock`), if it is not marked yet and still makes the pipeline the raise
++/// is for (`still_making`): whether it raised it. A `raise` that fails
++/// (false) leaves it unmarked. Once at most, never retried: the worker
++/// clears the mark and sets itself back only under the same lock
++/// ([`after_made`], [`set_own_priority`]), so no raise lands unmarked after
++/// it set itself back, and none outlasts the pipeline it was for.
++///
++/// `BOOST_CHECKING` is stored before `still_making` looks, as the worker
++/// gives the pipeline up ([`Making`]) before it looks at the mark
++/// ([`after_made`]), all sequentially consistent: either the worker sees
++/// `!= BOOST_NONE` and waits for the lock to clear it, or `still_making`
++/// sees the pipeline given up and the mark returns to `BOOST_NONE` with no
++/// raise. Because the lock-free fast path only skips on `BOOST_RAISED`, a
++/// stale waiter checking an already-finished pipeline never causes a
++/// concurrent live waiter or `boost_on_pop` to skip raising.
++fn raise_marked(
++    lock: &Mutex<()>,
++    mark: &AtomicU8,
++    still_making: impl FnOnce() -> bool,
++    raise: impl FnOnce() -> bool,
++) -> bool {
++    if mark.load(Ordering::Acquire) == BOOST_RAISED {
++        return false;
++    }
++    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
++    if mark.load(Ordering::Relaxed) == BOOST_RAISED {
++        return false;
++    }
++    mark.store(BOOST_CHECKING, Ordering::SeqCst);
++    if still_making() && raise() {
++        mark.store(BOOST_RAISED, Ordering::SeqCst);
++        return true;
++    }
++    mark.store(BOOST_NONE, Ordering::SeqCst);
++    false
++}
++
++/// A worker's priority as it knows it (`raised`, [`raised_now`]) after a
++/// pipeline: forgotten if a waiter raised it meanwhile (`mark`), so the
++/// worker sets it again before its next pipeline. Waiters only raise; only
++/// the worker lowers itself. Its lock (`lock`) is taken only when
++/// `mark != BOOST_NONE`.
++fn after_made(lock: &Mutex<()>, mark: &AtomicU8, raised: Option<bool>) -> Option<bool> {
++    if mark.load(Ordering::SeqCst) == BOOST_NONE {
++        return raised;
++    }
++    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
++    if mark.swap(BOOST_NONE, Ordering::SeqCst) == BOOST_RAISED { None } else { raised }
++}
++
++/// Sets a worker's own priority (`set`, normal if true) to `want` for its
++/// next pipeline, unless it has it already as it knows it (`raised`), or a
++/// waiter raised it (`mark`): raised, it stays so until [`after_made`].
++/// The priority it knows then. Under its lock (`lock`) only to change it,
++/// so no waiter's raise falls between the look at the mark and the change.
++fn set_own_priority(
++    lock: &Mutex<()>,
++    mark: &AtomicU8,
++    raised: Option<bool>,
++    want: bool,
++    set: impl FnOnce(bool),
++) -> Option<bool> {
++    if raised == Some(want) {
++        return raised;
++    }
++    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
++    if mark.load(Ordering::Relaxed) == BOOST_RAISED {
++        return raised;
++    }
++    set(want);
++    Some(want)
++}
++
++/// Raises a worker that just took `p` ([`Queue::pop`]) itself (`raise`), if
++/// a draw asked for `p` before ([`ready`] marks the ask before it queues it,
++/// under the queue's lock): whether it did ([`raise_marked`]). A thread that
++/// waits for `p` and looks at its maker later ([`boost_maker`]) finds it
++/// marked and leaves it.
++fn boost_on_pop(lock: &Mutex<()>, mark: &AtomicU8, p: &Pending, raise: impl FnOnce() -> bool) -> bool {
++    p.asked.load(Ordering::Relaxed) != u64::MAX && raise_marked(lock, mark, || true, raise)
++}
++
++/// Raises the worker making `p` (`raise`, given its index), through its
++/// lock and mark in `locks` and `marks` ([`raise_marked`]): whether it did.
++/// Its maker is looked at again under the lock, so a worker that finished
++/// `p` or gave it up to another meanwhile is left as it is.
++fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: impl FnOnce(usize) -> bool) -> bool {
++    let target = || boost_target(p.maker.load(Ordering::SeqCst), p.made.get().is_some());
++    let Some(i) = target() else { return false };
++    let (Some(lock), Some(mark)) = (locks.get(i), marks.get(i)) else { return false };
++    raise_marked(lock, mark, || target() == Some(i), || raise(i))
++}
++
++/// Raises the worker making `p` to normal priority, for a thread that waits
++/// for it: a below-normal worker is otherwise preempted by the title's own
++/// threads while the title's render thread waits on it (priority
++/// inversion). Once per worker until it sets itself back ([`after_made`]);
++/// never one that is done with `p` ([`boost_maker_in`]).
++fn boost_maker(p: &Pending) {
++    let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
++        let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
++        // SAFETY: a handle of ours with the right to set the priority, never closed.
++        handle != 0
++            && unsafe {
++                use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
++                SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0
++            }
++    });
++    if raised {
++        BOOSTS.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++/// Workers raised by a waiting thread ([`boost_maker`]), since the start.
++static BOOSTS: AtomicU64 = AtomicU64::new(0);
++
++/// Gives up a pipeline's maker (`slot`, [`Pending::maker`]) when the worker
++/// whose id it holds (`id`, [`worker_id`]) is done with it, however
++/// [`Pending::make`] ends. Left to another worker that took it since: one
++/// released unasked ([`Pending::release_if_unasked`]) can be asked for,
++/// queued and taken again before the worker that released it gets here.
++struct Making<'a> {
++    slot: &'a AtomicU32,
++    id: u32,
++}
++
++impl<'a> Making<'a> {
++    fn new(slot: &'a AtomicU32, id: u32) -> Self {
++        Self { slot, id }
++    }
++}
++
++impl Drop for Making<'_> {
++    fn drop(&mut self) {
++        // Sequentially consistent, before the worker looks at its mark
++        // ([`raise_marked`]).
++        let _ = self.slot.compare_exchange(self.id, 0, Ordering::SeqCst, Ordering::SeqCst);
++    }
++}
++
+ /// The workers' time since the start, in ns: waiting for a pipeline to
+ /// make, and making them (of which the translations' and the host's are
+ /// `TRANSLATION_NS` and the blobs' counts). Read by [`say_drained`].
+@@ -1990,6 +2371,10 @@ static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ /// The most pipelines waiting at once since the workers last ran out.
+ static PEAK: AtomicU64 = AtomicU64::new(0);
+ 
++/// The most pipelines waiting at once since the start: never reset, unlike
++/// [`PEAK`] ([`say_drained`]); said when the hold ends ([`progress`]).
++static HOLD_PEAK: AtomicU64 = AtomicU64::new(0);
++
+ /// The workers ran out of work: the "host pipelines: all made" line, after
+ /// a batch of 10 or more.
+ fn say_drained() {
+@@ -2290,7 +2675,7 @@ mod tests {
+     }
+ 
+     fn drained(queue: &mut Queue) -> Vec<String> {
+-        std::iter::from_fn(|| queue.pop()).map(|p| p.shaders[0].hash.clone()).collect()
++        std::iter::from_fn(|| queue.pop(0)).map(|p| p.shaders[0].hash.clone()).collect()
+     }
+ 
+     #[test]
+@@ -2457,6 +2842,514 @@ mod tests {
+         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
+         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
+     }
++
++    #[test]
++    fn boost_targets_only_a_worker_making_a_pipeline_not_yet_made() {
++        // No worker (queued, or a title thread makes it).
++        assert_eq!(boost_target(0, false), None);
++        assert_eq!(boost_target(1, false), Some(0));
++        assert_eq!(boost_target(BOOSTABLE as u32, false), Some(BOOSTABLE - 1));
++        // Made already: nothing to wait for.
++        assert_eq!(boost_target(3, true), None);
++        // Past the handles kept: left at its own priority.
++        assert_eq!(boost_target(BOOSTABLE as u32 + 1, false), None);
++        assert_eq!(boost_target(u32::MAX, false), None);
++    }
++
++    /// One worker's lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]).
++    fn priority_slot() -> (Mutex<()>, AtomicU8) {
++        (Mutex::new(()), AtomicU8::new(BOOST_NONE))
++    }
++
++    /// Runs `f` on another thread while `lock` is held here: what it
++    /// returned, or `None` if it waited for the lock (5 s).
++    fn without_lock<T: Send>(lock: &Mutex<()>, f: impl FnOnce() -> T + Send) -> Option<T> {
++        let held = lock.lock().unwrap();
++        std::thread::scope(|s| {
++            let (sent, got) = std::sync::mpsc::channel();
++            s.spawn(move || {
++                let _ = sent.send(f());
++            });
++            let got = got.recv_timeout(Duration::from_secs(5)).ok();
++            drop(held);
++            got
++        })
++    }
++
++    #[test]
++    fn boost_is_raised_once_and_only_the_worker_sets_itself_back() {
++        let (lock, mark) = priority_slot();
++        // Not raised, and at the priority it knows: the worker keeps it,
++        // without taking its lock.
++        assert_eq!(without_lock(&lock, || after_made(&lock, &mark, Some(false))), Some(Some(false)));
++        let kept = without_lock(&lock, || set_own_priority(&lock, &mark, Some(false), false, |_| panic!("kept")));
++        assert_eq!(kept, Some(Some(false)));
++        // The first waiter raises it; later ones find it marked, and leave
++        // it without taking the lock.
++        let mut raises = 0;
++        assert!(raise_marked(&lock, &mark, || true, || {
++            raises += 1;
++            true
++        }));
++        assert_eq!(raises, 1);
++        let later = without_lock(&lock, || raise_marked(&lock, &mark, || true, || panic!("raised already")));
++        assert_eq!(later, Some(false));
++        // Raised: the worker does not set itself back over it...
++        assert_eq!(set_own_priority(&lock, &mark, None, false, |_| panic!("raised by a waiter")), None);
++        // ...until done with the pipeline: forgotten, so set again before
++        // the next, and only once.
++        assert_eq!(after_made(&lock, &mark, Some(false)), None);
++        assert_eq!(mark.load(Ordering::SeqCst), BOOST_NONE);
++        assert_eq!(after_made(&lock, &mark, Some(false)), Some(false));
++        let mut set = Vec::new();
++        assert_eq!(set_own_priority(&lock, &mark, None, false, |normal| set.push(normal)), Some(false));
++        assert_eq!(set, [false]);
++        // A raise that fails (the thread is gone) leaves it unmarked.
++        assert!(!raise_marked(&lock, &mark, || true, || false));
++        assert_eq!(mark.load(Ordering::SeqCst), BOOST_NONE);
++    }
++
++    /// Each place the worker's finishing can fall around a waiter's raise:
++    /// the raise is made at most once (`raise` is `FnOnce`), never retried,
++    /// and never left on a worker that no longer knows it is raised.
++    #[test]
++    fn a_raise_never_retries_or_outlasts_the_pipeline_it_was_for() {
++        let id = worker_id(0);
++        let still = |maker: &AtomicU32| boost_target(maker.load(Ordering::SeqCst), false) == Some(0);
++
++        // Finished before the waiter took the lock: no raise, no mark.
++        let (lock, mark) = priority_slot();
++        let maker = AtomicU32::new(id);
++        drop(Making::new(&maker, id));
++        assert!(!raise_marked(&lock, &mark, || still(&maker), || panic!("no raise for a pipeline given up")));
++        assert_eq!(mark.load(Ordering::SeqCst), BOOST_NONE);
++
++        // Finished between the waiter's mark and its look: the worker sees
++        // the mark and waits for the lock; the look sees the pipeline given
++        // up, so no raise, and the mark is taken back before the worker
++        // gets the lock. The worker keeps the priority it knows.
++        let (lock, mark) = priority_slot();
++        let maker = AtomicU32::new(id);
++        let (did, after) = std::thread::scope(|s| {
++            let mut worker = None;
++            let did = raise_marked(
++                &lock,
++                &mark,
++                || {
++                    assert_eq!(mark.load(Ordering::SeqCst), BOOST_CHECKING, "checking before the look");
++                    assert!(lock.try_lock().is_err(), "looked at under the lock");
++                    drop(Making::new(&maker, id));
++                    worker = Some(s.spawn(|| after_made(&lock, &mark, Some(false))));
++                    still(&maker)
++                },
++                || panic!("no raise for a pipeline given up"),
++            );
++            (did, worker.unwrap().join().unwrap())
++        });
++        assert_eq!((did, after), (false, Some(false)));
++        assert_eq!(mark.load(Ordering::SeqCst), BOOST_NONE);
++
++        // Finished during the raise: the worker waits for the lock, then
++        // clears the mark and forgets its priority, so it sets itself back
++        // before its next pipeline. Raised once.
++        let (lock, mark) = priority_slot();
++        let maker = AtomicU32::new(id);
++        let mut raises = 0;
++        let (did, after) = std::thread::scope(|s| {
++            let mut worker = None;
++            let did = raise_marked(&lock, &mark, || still(&maker), || {
++                raises += 1;
++                drop(Making::new(&maker, id));
++                worker = Some(s.spawn(|| after_made(&lock, &mark, Some(false))));
++                true
++            });
++            (did, worker.unwrap().join().unwrap())
++        });
++        assert_eq!((did, after, raises), (true, None, 1));
++        assert_eq!(mark.load(Ordering::SeqCst), BOOST_NONE);
++
++        // The worker setting itself below normal for a pipeline while a
++        // waiter raises it for that pipeline: whichever takes the lock
++        // first, it ends raised and marked.
++        for worker_first in [true, false] {
++            let (lock, mark) = priority_slot();
++            let normal = AtomicBool::new(true);
++            let set = |n: bool| normal.store(n, Ordering::SeqCst);
++            let raise = || {
++                normal.store(true, Ordering::SeqCst);
++                true
++            };
++            let raised = if worker_first {
++                let raised = set_own_priority(&lock, &mark, None, false, set);
++                assert!(raise_marked(&lock, &mark, || true, raise));
++                raised
++            } else {
++                assert!(raise_marked(&lock, &mark, || true, raise));
++                set_own_priority(&lock, &mark, None, false, set)
++            };
++            assert!(
++                normal.load(Ordering::SeqCst) && mark.load(Ordering::SeqCst) == BOOST_RAISED,
++                "worker_first={worker_first}"
++            );
++            // Set back after that pipeline.
++            assert_eq!(after_made(&lock, &mark, raised), None);
++            assert_eq!(set_own_priority(&lock, &mark, None, false, set), Some(false));
++            assert!(!normal.load(Ordering::SeqCst));
++        }
++    }
++
++    /// A stale waiter provisionally checking a finished pipeline must not make
++    /// a concurrent live waiter (or `boost_on_pop`) skip raising the worker for
++    /// its new pipeline on the lock-free fast path.
++    #[test]
++    fn a_stale_waiter_checking_does_not_skip_a_live_waiter() {
++        let (lock, mark) = priority_slot();
++        let raises = AtomicU64::new(0);
++        let (in_check_tx, in_check_rx) = std::sync::mpsc::channel();
++        let (live_entered_tx, live_entered_rx) = std::sync::mpsc::channel();
++        let (live_done_tx, live_done_rx) = std::sync::mpsc::channel();
++        let (release_tx, release_rx) = std::sync::mpsc::channel();
++        let (stale_did, live_did) = std::thread::scope(|s| {
++            let (lock, mark, raises) = (&lock, &mark, &raises);
++            let stale = s.spawn(move || {
++                raise_marked(
++                    lock,
++                    mark,
++                    || {
++                        in_check_tx.send(()).unwrap();
++                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
++                        false
++                    },
++                    || panic!("stale waiter must not raise"),
++                )
++            });
++            in_check_rx.recv_timeout(Duration::from_secs(5)).unwrap();
++            assert_eq!(mark.load(Ordering::SeqCst), BOOST_CHECKING);
++            let live = s.spawn(move || {
++                live_entered_tx.send(()).unwrap();
++                let did = raise_marked(
++                    lock,
++                    mark,
++                    || true,
++                    || {
++                        raises.fetch_add(1, Ordering::SeqCst);
++                        true
++                    },
++                );
++                let _ = live_done_tx.send(did);
++                did
++            });
++            live_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
++            // While `stale` holds `lock` with `mark == BOOST_CHECKING`, `live` must wait on
++            // `lock` rather than returning `false` on the lock-free fast path.
++            assert_eq!(
++                live_done_rx.recv_timeout(Duration::from_millis(30)),
++                Err(std::sync::mpsc::RecvTimeoutError::Timeout),
++                "live waiter returned early while stale waiter held BOOST_CHECKING"
++            );
++            release_tx.send(()).unwrap();
++            let live_did = live_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
++            assert_eq!(live.join().unwrap(), live_did);
++            (stale.join().unwrap(), live_did)
++        });
++        assert!(!stale_did);
++        assert!(live_did, "live waiter must raise once stale waiter rolls back");
++        assert_eq!(raises.load(Ordering::SeqCst), 1);
++    }
++
++    /// A worker making pipelines one after another against a waiter that
++    /// raises it all the time: while it makes one, it is marked or at the
++    /// priority it knows (a raise it does not know of would be kept for
++    /// good); and once nothing raises it, it is back below normal.
++    #[test]
++    fn raises_and_set_backs_on_one_worker_never_leave_it_raised() {
++        let (lock, mark) = priority_slot();
++        let maker = AtomicU32::new(0);
++        let normal = AtomicBool::new(false);
++        let stop = AtomicBool::new(false);
++        let raises = AtomicU64::new(0);
++        let started = std::sync::Barrier::new(2);
++        let id = worker_id(0);
++        let raised = std::thread::scope(|s| {
++            let waiter = s.spawn(|| {
++                started.wait();
++                while !stop.load(Ordering::SeqCst) {
++                    let target = || boost_target(maker.load(Ordering::SeqCst), false);
++                    if target() == Some(0)
++                        && raise_marked(&lock, &mark, || target() == Some(0), || {
++                            normal.store(true, Ordering::SeqCst);
++                            true
++                        })
++                    {
++                        raises.fetch_add(1, Ordering::Relaxed);
++                    }
++                }
++            });
++            started.wait();
++            let mut raised = None;
++            let deadline = Instant::now() + Duration::from_secs(5);
++            let mut iter = 0u32;
++            while iter < 20_000 || (raises.load(Ordering::Relaxed) == 0 && Instant::now() < deadline) {
++                maker.store(id, Ordering::Release);
++                raised = set_own_priority(&lock, &mark, raised, false, |n| normal.store(n, Ordering::SeqCst));
++                {
++                    let _making = Making::new(&maker, id);
++                    if iter >= 20_000 && raises.load(Ordering::Relaxed) == 0 {
++                        std::thread::yield_now();
++                    }
++                    let _held = lock.lock().unwrap();
++                    assert!(
++                        mark.load(Ordering::SeqCst) == BOOST_RAISED || raised == Some(normal.load(Ordering::SeqCst)),
++                        "raised without the worker knowing it"
++                    );
++                }
++                raised = after_made(&lock, &mark, raised);
++                iter += 1;
++            }
++            stop.store(true, Ordering::SeqCst);
++            waiter.join().unwrap();
++            assert!(raises.load(Ordering::Relaxed) > 0, "the waiter raised it at least once");
++            raised
++        });
++        assert_eq!(mark.load(Ordering::SeqCst), BOOST_NONE, "no mark outlasts the last pipeline");
++        set_own_priority(&lock, &mark, raised, false, |n| normal.store(n, Ordering::SeqCst));
++        assert!(!normal.load(Ordering::SeqCst), "back below normal");
++    }
++
++    /// A waiter that looked at the maker of the pipeline it waits for, but
++    /// takes the worker's lock only after that worker finished it or gave
++    /// it up to another: it leaves the worker as it is.
++    #[test]
++    fn a_waiter_leaves_a_worker_that_finished_or_gave_up_its_pipeline() {
++        let locks = [const { Mutex::new(()) }; 4];
++        let marks = [const { AtomicU8::new(BOOST_NONE) }; 4];
++        for switched in [false, true] {
++            let p = pending("pixel", "awaited");
++            p.maker.store(worker_id(2), Ordering::Release);
++            let raised = Mutex::new(Vec::new());
++            let did = std::thread::scope(|s| {
++                let held = locks[2].lock().unwrap();
++                let waiter = s.spawn(|| {
++                    boost_maker_in(&p, &locks, &marks, |i| {
++                        raised.lock().unwrap().push(i);
++                        true
++                    })
++                });
++                // Time for the waiter to look and wait for the lock; one that
++                // looks later finds the same and leaves worker 2 as well.
++                std::thread::sleep(Duration::from_millis(20));
++                if switched {
++                    // Released unasked, asked for and taken by worker 3
++                    // before worker 2's guard drops.
++                    let _making = Making::new(&p.maker, worker_id(2));
++                    p.maker.store(worker_id(3), Ordering::Release);
++                } else {
++                    let _ = p.made.set(None);
++                    drop(Making::new(&p.maker, worker_id(2)));
++                }
++                drop(held);
++                waiter.join().unwrap()
++            });
++            let raised = raised.into_inner().unwrap();
++            assert_eq!(marks[2].load(Ordering::SeqCst), BOOST_NONE, "switched={switched}: worker 2 not raised");
++            // A waiter that looked after the switch raises worker 3, which makes `p` now.
++            assert!(raised.iter().all(|&i| switched && i == 3), "switched={switched}: {raised:?}");
++            assert_eq!(did, !raised.is_empty());
++            assert_eq!(p.maker.load(Ordering::Acquire), if switched { worker_id(3) } else { 0 });
++            marks.iter().for_each(|m| m.store(BOOST_NONE, Ordering::SeqCst));
++        }
++        // Made before the first look: nothing to raise.
++        let p = pending("pixel", "made");
++        p.maker.store(worker_id(1), Ordering::Release);
++        let _ = p.made.set(None);
++        assert!(!boost_maker_in(&p, &locks, &marks, |_| panic!("made already")));
++        // Past the slots: never raised.
++        let past = pending("pixel", "past the slots");
++        past.maker.store(worker_id(9), Ordering::Release);
++        assert!(!boost_maker_in(&past, &locks, &marks, |_| panic!("no slot, no raise")));
++    }
++
++    /// A pipeline a draw asked for while it was still queued: a thread that
++    /// waited for it from then (`wait_budgeted`, [`until_made`]) found no
++    /// maker to raise, and might not wake again before it is made. The
++    /// worker that takes it raises itself, once; the waiter then leaves it.
++    #[test]
++    fn a_worker_raises_itself_for_a_pipeline_asked_for_before_it_took_it() {
++        let locks = [const { Mutex::new(()) }; 4];
++        let boosted = [const { AtomicU8::new(BOOST_NONE) }; 4];
++        let mut queue = Queue::new();
++        let [asked, unasked] = [pending("pixel", "asked"), pending("vertex", "unasked")];
++        // As `ready` does: the ask is marked, then the pipeline queued.
++        asked.asked.store(7, Ordering::Relaxed);
++        assert_eq!(queue.push(&unasked, QUEUED), Some(true));
++        assert_eq!(queue.push(&asked, REQUESTED), Some(true));
++        // A waiter now finds no maker.
++        assert_eq!(boost_target(asked.maker.load(Ordering::Acquire), false), None);
++
++        let first = queue.pop(2).unwrap();
++        assert!(Arc::ptr_eq(&first, &asked));
++        let mut raises = 0;
++        assert!(
++            boost_on_pop(&locks[2], &boosted[2], &first, || {
++                raises += 1;
++                true
++            }),
++            "raised at the pop"
++        );
++        assert_eq!(raises, 1);
++        assert_eq!(boosted[2].load(Ordering::SeqCst), BOOST_RAISED);
++        // The waiter's next look finds it raised already, and leaves it.
++        assert_eq!(boost_target(first.maker.load(Ordering::Acquire), false), Some(2));
++        assert!(!boost_maker_in(&first, &locks, &boosted, |_| panic!("raised already")));
++        // Set back after it, as after a waiter's raise.
++        assert_eq!(after_made(&locks[2], &boosted[2], Some(false)), None);
++        assert_eq!(boosted[2].load(Ordering::SeqCst), BOOST_NONE);
++
++        // One nothing asked for keeps the worker where it is.
++        let second = queue.pop(1).unwrap();
++        assert!(Arc::ptr_eq(&second, &unasked));
++        assert!(!boost_on_pop(&locks[1], &boosted[1], &second, || panic!("not asked for")));
++        assert_eq!(boosted[1].load(Ordering::SeqCst), BOOST_NONE);
++    }
++
++    /// The warm manifest passes a pipeline over for its blob (`warming`
++    /// decided while nothing had asked for it); a draw that asks before it is
++    /// released makes the release refuse, and the pipeline is made, not left
++    /// unmade for the draw waiting for it.
++    #[test]
++    fn a_pipeline_the_manifest_passes_over_is_made_if_a_draw_asks_meanwhile() {
++        let p = pending("pixel", "warm");
++        let warming = p.needs_blob_only(false);
++        assert!(warming);
++        let skip = super::super::manifest::warm_decision(super::super::manifest::Mode::On, warming, true, true)
++            == super::super::manifest::Warm::Skip;
++        assert!(skip);
++        // A draw asks after the decision ([`ready`]).
++        p.asked.store(3, Ordering::Relaxed);
++        let made = warm_or_make(
++            skip,
++            || panic!("passed over undescribed"),
++            || p.release_if_unasked(false),
++            || Some("host pipeline"),
++        );
++        assert_eq!(made, Some(Some("host pipeline")));
++        assert!(!p.warmed.load(Ordering::Relaxed), "not released");
++
++        // Nothing asked: released, nothing made.
++        let q = pending("pixel", "warm unasked");
++        let made = warm_or_make(true, || panic!("undescribed"), || q.release_if_unasked(false), || -> Option<&str> {
++            panic!("not made")
++        });
++        assert_eq!(made, None);
++        assert!(q.warmed.load(Ordering::Relaxed));
++        assert_eq!(q.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
++
++        // Passed over for its blob on disk without the manifest: the same.
++        let r = pending("pixel", "on disk");
++        let made = warm_or_make(
++            false,
++            || {
++                r.asked.store(4, Ordering::Relaxed);
++                (None, true)
++            },
++            || r.release_if_unasked(false),
++            || Some("host pipeline"),
++        );
++        assert_eq!(made, Some(Some("host pipeline")));
++        // Made or refused without being passed over: as described.
++        assert_eq!(warm_or_make(false, || (Some(1), false), || panic!("no release"), || panic!("no remake")), Some(Some(1)));
++        assert_eq!(warm_or_make(false, || (None::<u8>, false), || panic!("no release"), || panic!("no remake")), Some(None));
++    }
++
++    /// A pipeline passed over counts as passed over (and as skipped by the
++    /// manifest, if it was) only once released: refused because a draw asked
++    /// meanwhile, it is made after all and counted by neither.
++    #[test]
++    fn a_pipeline_passed_over_is_counted_only_once_released() {
++        for (skip, released, expected) in [
++            (true, true, (true, true)),
++            (false, true, (true, false)),
++            (true, false, (false, false)),
++            (false, false, (false, false)),
++        ] {
++            assert_eq!(passed_over_counted(skip, released), expected, "skip={skip} released={released}");
++        }
++        // Refused, then made: `warm_or_make` returns what it made, so
++        // `Pending::make` never reaches the count.
++        let p = pending("pixel", "refused then made");
++        p.asked.store(1, Ordering::Relaxed);
++        assert_eq!(warm_or_make(true, || panic!("undescribed"), || p.release_if_unasked(false), || Some(1)), Some(Some(1)));
++    }
++
++    /// One kept resident (the world's load, `LARP_KEEP_WORLD_LOAD`, or any
++    /// other reason) is not made only for its blob, so the manifest never
++    /// passes it over unless the commit guard clears retention.
++    #[test]
++    fn a_kept_pipeline_is_never_passed_over_by_the_manifest() {
++        use super::super::manifest::{Mode, Warm, warm_decision};
++        let p = pending("pixel", "world load");
++        p.world.store(true, Ordering::Relaxed);
++        let kept = kept_under_commit_guard(p.world.load(Ordering::Relaxed), false);
++        assert!(!p.needs_blob_only(kept));
++        for mode in [Mode::Off, Mode::On, Mode::Verify] {
++            assert_eq!(warm_decision(mode, p.needs_blob_only(kept), true, true), Warm::Normal, "{mode:?}");
++        }
++        let under_pressure = kept_under_commit_guard(p.world.load(Ordering::Relaxed), true);
++        assert!(p.needs_blob_only(under_pressure));
++        assert_eq!(warm_decision(Mode::On, p.needs_blob_only(under_pressure), true, true), Warm::Skip);
++    }
++
++    #[test]
++    fn a_popped_pipeline_names_its_worker_until_it_is_done() {
++        let mut queue = Queue::new();
++        let [v, c] = [pending("vertex", "v"), pending("compute", "c")];
++        for p in [&v, &c] {
++            assert_eq!(queue.push(p, QUEUED), Some(true));
++        }
++        assert_eq!(v.maker.load(Ordering::Acquire), 0);
++        let first = queue.pop(3).unwrap();
++        assert!(Arc::ptr_eq(&first, &c));
++        assert_eq!(c.maker.load(Ordering::Acquire), 4);
++        assert_eq!(boost_target(c.maker.load(Ordering::Acquire), false), Some(3));
++        {
++            let _making = Making::new(&c.maker, worker_id(3));
++        }
++        assert_eq!(c.maker.load(Ordering::Acquire), 0);
++        // Cleared on a panic out of `make` too.
++        let second = queue.pop(0).unwrap();
++        assert_eq!(second.maker.load(Ordering::Acquire), worker_id(0));
++        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            let _making = Making::new(&second.maker, worker_id(0));
++            panic!("make failed");
++        }));
++        assert!(unwound.is_err());
++        assert_eq!(v.maker.load(Ordering::Acquire), 0);
++    }
++
++    /// A worker that released its pipeline unasked ([`Pending::release_if_unasked`])
++    /// can see it asked for, queued and taken by another worker before its
++    /// own guard drops: the guard leaves the new worker's id, so a thread
++    /// waiting for the pipeline raises the worker that makes it.
++    #[test]
++    fn a_departing_worker_clears_only_its_own_maker() {
++        let mut queue = Queue::new();
++        let p = pending("pixel", "released and taken again");
++        assert_eq!(queue.push(&p, QUEUED), Some(true));
++        let taken = queue.pop(2).unwrap();
++        {
++            let _making = Making::new(&taken.maker, worker_id(2));
++            assert!(taken.release_if_unasked(false));
++            taken.asked.store(5, Ordering::Relaxed);
++            assert_eq!(queue.push(&taken, REQUESTED), Some(true));
++            let again = queue.pop(5).unwrap();
++            assert!(Arc::ptr_eq(&again, &taken));
++        }
++        assert_eq!(taken.maker.load(Ordering::Acquire), worker_id(5), "the successor's id is kept");
++        assert_eq!(boost_target(taken.maker.load(Ordering::Acquire), false), Some(5));
++        // The successor's own guard clears it.
++        drop(Making::new(&taken.maker, worker_id(5)));
++        assert_eq!(taken.maker.load(Ordering::Acquire), 0);
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+new file mode 100644
+index 0000000..f1839c3
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -0,0 +1,753 @@
++//! The warm manifest: for each title pipeline made in an earlier run of the
++//! same build, the name of its blob on disk (`super::blobs::name`), so that a
++//! start after the first passes over a pipeline made only for its blob
++//! (`super::make`, `Pending::make`) without translating its shaders or
++//! describing its host pipeline (`HostPipeline::new`) to learn that name.
++//!
++//! A blob's name is a hash of the host description, which follows from the
++//! title pipeline's key only for one build of everything between them: the
++//! executable (translator, root signatures, the host's description of the
++//! state), the translation's settings ([`translation_settings`]), the
++//! shader replacements, the driver, the static samplers' places
++//! (`super::samplers`), the host's D3D12 runtime and the environment's
++//! switches. The file holds a hash of all of them ([`Parts`]); a file of
++//! another identity is not read, and the next save writes it anew. A name
++//! with this run's own sampler places is never kept ([`note`]). A pipeline
++//! passed over by the manifest still has its blob checked on disk
++//! (`super::blobs::on_disk`), so a missing or deleted blob is made as before.
++//!
++//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
++//! identity (32 bytes), then records of 32 bytes: the title pipeline's key
++//! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
++//! record is ignored; of two records of one key the later wins. It is written
++//! whole, to a temporary name renamed over it, by whoever saves the list of
++//! creations (`super::blobs::save_created`), when something changed.
++//!
++//! `LARP_WARM_MANIFEST` (read as `larp_core::switch::word_in` reads a word):
++//! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
++//! off; `verify` makes each pipeline the manifest would pass over anyway and
++//! warns of an entry whose name differs. Any other value warns and is on. Off
++//! with the blobs off (`LARP_PIPELINE_BLOBS=0`) or kept in process.
++
++use std::collections::HashMap;
++use std::ffi::{OsStr, OsString};
++use std::fs::File;
++use std::io::{self, Write};
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Mutex, OnceLock};
++
++const FILE: &str = "warm-manifest-v1.bin";
++const MAGIC: &[u8; 8] = b"VICMAN01";
++/// The first of the identity's parts: a change of the format or of what a
++/// name follows from changes it.
++const VERSION: &[u8] = b"warm-manifest-v1";
++const IDENTITY: usize = 32;
++const HEADER: usize = MAGIC.len() + IDENTITY;
++const RECORD: usize = 32;
++
++/// Variables of these names change nothing a blob's name follows from:
++/// runtime knobs, logging and this switch itself.
++const RUNTIME_ONLY: [&str; 13] = [
++    "LARP_PRELOAD",
++    "LARP_KEEP_GRAPHICS_PIPELINES",
++    "LARP_KEEP_DRAWN_PIPELINES",
++    "LARP_KEEP_WORLD_LOAD",
++    "LARP_QUAD_PREWARM",
++    "LARP_QUAD_VARIANT_WAIT",
++    "LARP_PIPELINE_WAIT_MS",
++    "LARP_PIPELINE_HOLD_PRIORITY",
++    "LARP_PIPELINE_BLOBS_MEMORY_MB",
++    "LARP_WORKER_STACK_MB",
++    "LARP_LOG",
++    "LARP_CARD_TIMES",
++    "LARP_WARM_MANIFEST",
++];
++/// Nor do those with these prefixes.
++const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
++
++/// `LARP_WARM_MANIFEST`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Mode {
++    Off,
++    On,
++    Verify,
++}
++
++/// The words `LARP_WARM_MANIFEST` takes.
++const WORDS: [&str; 9] = ["0", "off", "false", "no", "1", "on", "true", "yes", "verify"];
++
++/// `LARP_WARM_MANIFEST`'s mode: on unless an off word or `verify`; a value
++/// that is none of [`WORDS`] warns (`larp_core::switch::word_in`) and is on.
++fn parse_mode(value: Option<&OsStr>) -> Mode {
++    match larp_core::switch::word_in("LARP_WARM_MANIFEST", value, &WORDS) {
++        Some("0" | "off" | "false" | "no") => Mode::Off,
++        Some("verify") => Mode::Verify,
++        _ => Mode::On,
++    }
++}
++
++/// What `Pending::make` does with a pipeline.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Warm {
++    /// Describes and makes it as without a manifest (`blobs::unless_on_disk`).
++    Normal,
++    /// Passes it over: its blob is on disk under the name the manifest has.
++    Skip,
++    /// Describes it as without a manifest and checks the name against it.
++    Verify,
++}
++
++/// What `Pending::make` does with a pipeline made only for its blob
++/// (`warming`), given whether the manifest has a name for it (`listed`) and
++/// whether a blob of that name is on disk.
++pub(crate) fn warm_decision(mode: Mode, warming: bool, listed: bool, on_disk: bool) -> Warm {
++    if !warming || !listed || !on_disk {
++        return Warm::Normal;
++    }
++    match mode {
++        Mode::Off => Warm::Normal,
++        Mode::On => Warm::Skip,
++        Mode::Verify => Warm::Verify,
++    }
++}
++
++/// Pipelines passed over by the manifest, and entries `verify` found wrong.
++pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
++pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
++
++type Entries = HashMap<[u8; 16], [u8; 16]>;
++
++struct Loaded {
++    mode: Mode,
++    path: PathBuf,
++    identity: [u8; IDENTITY],
++    state: Mutex<State>,
++}
++
++struct State {
++    entries: Entries,
++    /// Changed since the file was read or written.
++    dirty: bool,
++}
++
++static MANIFEST: OnceLock<Loaded> = OnceLock::new();
++/// One save at a time, in the order their contents were taken.
++static FLUSHING: Mutex<()> = Mutex::new(());
++
++fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
++    loaded.state.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// Reads the manifest of this build, if it is on (`make::listed`, before
++/// the listed pipelines are queued; until then every pipeline is made as
++/// without one). Hashes the executable, on the calling thread.
++pub(crate) fn load() {
++    if MANIFEST.get().is_some() {
++        return;
++    }
++    let mode = parse_mode(std::env::var_os("LARP_WARM_MANIFEST").as_deref());
++    if mode == Mode::Off {
++        tracing::info!("pipeline warm manifest: off (LARP_WARM_MANIFEST)");
++        return;
++    }
++    let Some(dir) = super::blobs::entries_dir() else {
++        tracing::debug!("pipeline warm manifest: off, the pipelines' blobs are not kept on disk");
++        return;
++    };
++    let began = std::time::Instant::now();
++    let Some(identity) = identity_now(dir) else { return };
++    let path = dir.join(FILE);
++    let (entries, found) = match std::fs::read(&path) {
++        Ok(bytes) => match decode(&bytes, &identity) {
++            Some(entries) => (entries, "this build's"),
++            None => (Entries::new(), "another build's, replaced at the next save"),
++        },
++        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
++        Err(e) => {
++            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
++            (Entries::new(), "unreadable")
++        }
++    };
++    let count = entries.len();
++    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
++    if MANIFEST.set(loaded).is_err() {
++        return;
++    }
++    let ms = began.elapsed().as_millis() as u64;
++    if count > 0 {
++        tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
++    } else {
++        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
++    }
++}
++
++/// The mode of a loaded manifest; [`Mode::Off`] without one.
++pub(crate) fn mode() -> Mode {
++    MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
++}
++
++/// The blob's name the manifest has for the title pipeline with `key`.
++pub(crate) fn expected(key: &str) -> Option<String> {
++    let loaded = MANIFEST.get()?;
++    let key = hex16(key)?;
++    let name = *state(loaded).entries.get(&key)?;
++    Some(to_hex(&name))
++}
++
++/// The title pipeline with `key` was made, loaded or passed over under the
++/// blob's name `name` (`blobs::take_last_name`). A key or name that is not
++/// 32 lower-case hex digits is not kept. A name that holds this run's own
++/// static sampler places (`run_own`, `super::samplers::take_run_own`) is not
++/// kept either, and drops the key's entry: a later run never reads that blob,
++/// and would pass the pipeline over for an older one of another name.
++pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
++    let Some(loaded) = MANIFEST.get() else { return };
++    let mut state = state(loaded);
++    if described_into(&mut state.entries, key, name.as_deref(), run_own) {
++        state.dirty = true;
++    }
++}
++
++/// [`note`] in `entries`; whether that changed them.
++fn described_into(entries: &mut Entries, key: &str, name: Option<&str>, run_own: bool) -> bool {
++    if run_own {
++        return hex16(key).is_some_and(|key| entries.remove(&key).is_some());
++    }
++    name.is_some_and(|name| note_into(entries, key, name))
++}
++
++/// Puts `key`'s `name` in `entries`; whether that changed them.
++fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
++    let (Some(key), Some(name)) = (hex16(key), hex16(name)) else { return false };
++    entries.insert(key, name) != Some(name)
++}
++
++/// Drops the entry of the title pipeline with `key`.
++pub(crate) fn forget(key: &str) {
++    let (Some(loaded), Some(key)) = (MANIFEST.get(), hex16(key)) else { return };
++    let mut state = state(loaded);
++    if state.entries.remove(&key).is_some() {
++        state.dirty = true;
++    }
++}
++
++/// `verify`: whether the name the pipeline with `key` was described under
++/// (`actual`) is the one the manifest has; a mismatch is counted and said.
++pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool {
++    if actual == Some(expected) {
++        return true;
++    }
++    let n = MISMATCHED.fetch_add(1, Ordering::Relaxed);
++    if n < 16 {
++        tracing::warn!(
++            pipeline = key,
++            expected,
++            actual = actual.unwrap_or("none"),
++            "pipeline warm manifest: an entry names another blob than the pipeline's (LARP_WARM_MANIFEST=verify), it is replaced"
++        );
++    }
++    false
++}
++
++/// Writes the manifest if it changed (`blobs::save_created`): the number of
++/// entries written, `None` without a manifest or a change. A failed write
++/// is tried again at the next save.
++pub(crate) fn flush() -> Option<io::Result<usize>> {
++    let loaded = MANIFEST.get()?;
++    let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
++    let entries: Vec<([u8; 16], [u8; 16])> = {
++        let mut state = state(loaded);
++        if !state.dirty {
++            return None;
++        }
++        state.dirty = false;
++        state.entries.iter().map(|(k, v)| (*k, *v)).collect()
++    };
++    let count = entries.len();
++    let bytes = encode(&loaded.identity, entries);
++    match write_whole(&loaded.path, &bytes) {
++        Ok(()) => {
++            tracing::debug!(
++                entries = count,
++                skipped = SKIPPED.load(Ordering::Relaxed),
++                mismatched = MISMATCHED.load(Ordering::Relaxed),
++                "pipeline warm manifest: written"
++            );
++            Some(Ok(count))
++        }
++        Err(e) => {
++            state(loaded).dirty = true;
++            Some(Err(e))
++        }
++    }
++}
++
++/// The file's entries, if it is a manifest of `identity`.
++fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
++    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
++        return None;
++    }
++    let mut entries = Entries::new();
++    // `chunks_exact` leaves a torn last record out.
++    for record in bytes[HEADER..].chunks_exact(RECORD) {
++        let (key, name) = record.split_at(16);
++        if let (Ok(key), Ok(name)) = (key.try_into(), name.try_into()) {
++            entries.insert(key, name);
++        }
++    }
++    Some(entries)
++}
++
++/// The file of `entries` (in sorted order, so that one content is one file).
++fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
++    entries.sort_unstable();
++    let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD);
++    bytes.extend_from_slice(MAGIC);
++    bytes.extend_from_slice(identity);
++    for (key, name) in entries {
++        bytes.extend_from_slice(&key);
++        bytes.extend_from_slice(&name);
++    }
++    bytes
++}
++
++/// Writes `bytes` to a temporary name beside `path`, renamed over it when
++/// whole: the file under `path` is always a whole one.
++fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
++    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
++    let written = File::create(&tmp)
++        .and_then(|mut file| {
++            file.write_all(bytes)?;
++            file.sync_data()
++        })
++        .and_then(|()| std::fs::rename(&tmp, path));
++    if written.is_err() {
++        let _ = std::fs::remove_file(&tmp);
++    }
++    written
++}
++
++/// 32 lower-case hex digits as 16 bytes; `None` for anything else.
++fn hex16(text: &str) -> Option<[u8; 16]> {
++    let digits = text.as_bytes();
++    if digits.len() != 32 {
++        return None;
++    }
++    let nibble = |c: u8| match c {
++        b'0'..=b'9' => Some(c - b'0'),
++        b'a'..=b'f' => Some(c - b'a' + 10),
++        _ => None,
++    };
++    let mut bytes = [0u8; 16];
++    for (byte, pair) in bytes.iter_mut().zip(digits.chunks_exact(2)) {
++        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
++    }
++    Some(bytes)
++}
++
++fn to_hex(bytes: &[u8; 16]) -> String {
++    use std::fmt::Write;
++    bytes.iter().fold(String::with_capacity(32), |mut text, b| {
++        let _ = write!(text, "{b:02x}");
++        text
++    })
++}
++
++/// What a blob's name follows from, beyond the title pipeline's key.
++#[derive(Clone)]
++struct Parts {
++    /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
++    dir: Vec<u8>,
++    /// The executable's hash: the translator, the host's description of a
++    /// pipeline and every other compiled part.
++    exe: [u8; 32],
++    /// The translation's settings ([`translation_settings`]); its sources
++    /// and the package version are in [`Parts::exe`].
++    translation: [u8; 32],
++    diagnostics: bool,
++    /// The shader replacements (`crate::shader_replace::identity`).
++    replacements: [u8; 32],
++    /// The NVIDIA driver's version and whether the GPU is a Blackwell
++    /// (they choose a replacement's variant).
++    driver: Option<u32>,
++    blackwell: bool,
++    /// What the static samplers' places in a name are this run
++    /// (`super::samplers::identity`): the list's, none, or this run's own.
++    samplers: &'static [u8],
++    /// The loaded D3D12 runtime's modules: path, size and time.
++    modules: [Vec<u8>; 2],
++    /// The `LARP_` and `VKD3D_` variables that may change a description.
++    env: Vec<(Vec<u8>, Vec<u8>)>,
++}
++
++impl Parts {
++    fn identity(&self) -> [u8; IDENTITY] {
++        let mut hash = blake3::Hasher::new();
++        let mut part = |bytes: &[u8]| {
++            hash.update(&(bytes.len() as u64).to_le_bytes());
++            hash.update(bytes);
++        };
++        part(VERSION);
++        part(&self.dir);
++        part(&self.exe);
++        part(&self.translation);
++        part(&[u8::from(self.diagnostics)]);
++        part(&self.replacements);
++        let mut driver = vec![u8::from(self.driver.is_some())];
++        driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
++        driver.push(u8::from(self.blackwell));
++        part(&driver);
++        part(self.samplers);
++        for module in &self.modules {
++            part(module);
++        }
++        part(&(self.env.len() as u64).to_le_bytes());
++        for (key, value) in &self.env {
++            part(key);
++            part(value);
++        }
++        *hash.finalize().as_bytes()
++    }
++}
++
++/// This run's identity, `None` (no manifest) if the executable cannot be read.
++fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
++    let exe = match exe_hash() {
++        Ok(exe) => exe,
++        Err(e) => {
++            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
++            return None;
++        }
++    };
++    let host = crate::host::host();
++    let parts = Parts {
++        dir: dir.as_os_str().as_encoded_bytes().to_vec(),
++        exe,
++        translation: translation_settings(),
++        diagnostics: cfg!(feature = "diagnostics"),
++        replacements: crate::shader_replace::identity(),
++        driver: host.and_then(|h| h.nvidia_driver_version()),
++        blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
++        // After the host is made: its device primes the samplers.
++        samplers: super::samplers::identity(),
++        modules: [module("d3d12.dll"), module("D3D12Core.dll")],
++        env: blob_env(std::env::vars_os()),
++    };
++    Some(parts.identity())
++}
++
++/// The settings a translation runs with, as the shader cache's identity
++/// takes them in: `build` in `crate::shader_cache` hashes the translator's
++/// sources (`larp_shader::sources`), its own source, the package version,
++/// the loop limit (`larp_shader::emit::loop_limit`), the view heap's null
++/// slot (`view_heap_limit`) and the end of the title's slots there
++/// (`view_title_limit`), whether the host runs waves of 32
++/// (`host_uses_wave32`), every switch a translation reads
++/// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
++/// hashes the same settings, by the same accessors, the switches by name
++/// whatever their prefix, so none is left to [`blob_env`]; the sources, that
++/// file and the package version are in the executable's hash
++/// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
++/// An input added to `build` is to be added here.
++fn translation_settings() -> [u8; 32] {
++    let mut hash = blake3::Hasher::new();
++    hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
++    // The view heap's limits follow from the host's regions, known once
++    // they are probed (as the shader cache's identity probes them).
++    crate::descriptor::host::probe_view_limit();
++    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
++    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
++    hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
++    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
++    hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
++    for name in larp_shader::SWITCHES {
++        hash.update(&(name.len() as u64).to_le_bytes());
++        hash.update(name.as_bytes());
++        match std::env::var_os(name) {
++            Some(value) => {
++                let value = value.as_encoded_bytes();
++                hash.update(&[1]);
++                hash.update(&(value.len() as u64).to_le_bytes());
++                hash.update(value);
++            }
++            None => {
++                hash.update(&[0]);
++            }
++        }
++    }
++    *hash.finalize().as_bytes()
++}
++
++fn exe_hash() -> io::Result<[u8; 32]> {
++    let file = File::open(std::env::current_exe()?)?;
++    let mut hash = blake3::Hasher::new();
++    hash.update_reader(file)?;
++    Ok(*hash.finalize().as_bytes())
++}
++
++/// The loaded module `name`: its path, size and modification time, or that
++/// it is not loaded.
++fn module(name: &str) -> Vec<u8> {
++    use std::os::windows::ffi::OsStringExt;
++    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
++    const ROOM: usize = 32_768;
++    let mut out = name.as_bytes().to_vec();
++    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
++    // SAFETY: a terminated name; no reference is taken.
++    let handle = unsafe { GetModuleHandleW(wide.as_ptr()) };
++    if handle.is_null() {
++        out.extend_from_slice(b": not loaded");
++        return out;
++    }
++    let mut path = vec![0u16; ROOM];
++    // SAFETY: a module's handle and a buffer of the length given.
++    let length = unsafe { GetModuleFileNameW(handle, path.as_mut_ptr(), ROOM as u32) } as usize;
++    // The whole buffer: a path cut short.
++    let Some(path) = path.get(..length).filter(|p| !p.is_empty() && p.len() < ROOM) else {
++        out.extend_from_slice(b": no path");
++        return out;
++    };
++    let path = PathBuf::from(OsString::from_wide(path));
++    out.extend_from_slice(b": ");
++    out.extend_from_slice(path.as_os_str().as_encoded_bytes());
++    match std::fs::metadata(&path) {
++        Ok(meta) => {
++            out.extend_from_slice(&meta.len().to_le_bytes());
++            let time = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
++            out.extend_from_slice(&time.map_or(0, |t| t.as_nanos()).to_le_bytes());
++        }
++        Err(e) => out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes()),
++    }
++    out
++}
++
++/// Whether the variable `key` may change what a pipeline is described as.
++fn affects_blobs(key: &OsStr) -> bool {
++    let key = key.to_string_lossy().to_ascii_uppercase();
++    (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
++        && !RUNTIME_ONLY.contains(&key.as_str())
++        && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
++}
++
++/// Those of `vars` that [`affects_blobs`], sorted by name and value.
++fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, Vec<u8>)> {
++    let mut env: Vec<_> = vars
++        .filter(|(key, _)| affects_blobs(key))
++        .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
++        .collect();
++    env.sort();
++    env
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn parts() -> Parts {
++        Parts {
++            dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
++            exe: [1; 32],
++            translation: [2; 32],
++            diagnostics: false,
++            replacements: [3; 32],
++            driver: Some(61664),
++            blackwell: false,
++            samplers: b"title places",
++            modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
++            env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
++        }
++    }
++
++    #[test]
++    fn every_part_changes_the_identity() {
++        type Flip = fn(&mut Parts);
++        let flips: [(&str, Flip); 15] = [
++            ("dir", |p| p.dir.push(b'2')),
++            ("exe", |p| p.exe[31] ^= 1),
++            ("translation settings", |p| p.translation[0] ^= 1),
++            ("diagnostics", |p| p.diagnostics = true),
++            ("replacements", |p| p.replacements[5] ^= 1),
++            ("driver version", |p| p.driver = Some(61665)),
++            ("driver unknown", |p| p.driver = None),
++            ("blackwell", |p| p.blackwell = true),
++            // The static samplers' places: a refused list, or no order kept.
++            ("samplers refused", |p| p.samplers = b"this run's places"),
++            ("samplers unordered", |p| p.samplers = b"unordered"),
++            ("d3d12", |p| p.modules[0].push(b'!')),
++            ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
++            ("env value", |p| p.env[0].1 = b"2".to_vec()),
++            ("env added", |p| p.env.push((b"VKD3D_CONFIG".to_vec(), b"fault".to_vec()))),
++            // Length prefixes: moving a byte between parts is a change.
++            ("env split", |p| p.env[0] = (b"LARP_X1".to_vec(), Vec::new())),
++        ];
++        let base = parts().identity();
++        assert_eq!(base, parts().identity(), "deterministic");
++        let mut seen = std::collections::HashSet::from([base]);
++        for (name, flip) in flips {
++            let mut p = parts();
++            flip(&mut p);
++            assert!(seen.insert(p.identity()), "{name} did not change the identity");
++        }
++    }
++
++    #[test]
++    fn the_environment_leaves_out_runtime_knobs() {
++        let vars = [
++            "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
++            "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
++            "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
++            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX",
++            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
++        ];
++        let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
++        let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
++        assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
++    }
++
++    /// No runtime knob, by name or prefix, leaves out of the identity a
++    /// variable a blob's name follows from: the translator's switches, the
++    /// shader replacements, or the blobs' own switch.
++    #[test]
++    fn runtime_knobs_never_name_a_description_input() {
++        let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
++        for input in inputs {
++            assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
++            assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
++        }
++        for knob in RUNTIME_ONLY {
++            assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
++        }
++    }
++
++    fn name(n: u8) -> [u8; 16] {
++        [n; 16]
++    }
++
++    #[test]
++    fn the_file_round_trips_and_reads_safely() {
++        let identity = [7u8; IDENTITY];
++        let entries = vec![(name(1), name(2)), (name(3), name(4)), (name(5), name(6))];
++        let bytes = encode(&identity, entries.clone());
++        assert_eq!(bytes.len(), HEADER + 3 * RECORD);
++        let expected: Entries = entries.iter().copied().collect();
++        assert_eq!(decode(&bytes, &identity), Some(expected.clone()));
++        // Sorted: one content is one file.
++        assert_eq!(bytes, encode(&identity, entries.iter().rev().copied().collect()));
++
++        // A torn last record is left out.
++        let mut torn = bytes.clone();
++        torn.extend_from_slice(&[9; RECORD - 1]);
++        assert_eq!(decode(&torn, &identity), Some(expected.clone()));
++
++        // Another build's, another format's, or no manifest at all.
++        assert_eq!(decode(&bytes, &[8u8; IDENTITY]), None);
++        let mut magic = bytes.clone();
++        magic[0] ^= 1;
++        assert_eq!(decode(&magic, &identity), None);
++        assert_eq!(decode(&bytes[..HEADER - 1], &identity), None);
++        assert_eq!(decode(&bytes[..HEADER], &identity), Some(Entries::new()));
++
++        // Of two records of one key, the later wins.
++        let mut twice = bytes.clone();
++        twice.extend_from_slice(&name(3));
++        twice.extend_from_slice(&name(9));
++        assert_eq!(decode(&twice, &identity).unwrap().get(&name(3)), Some(&name(9)));
++
++        // Written whole and read back.
++        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
++        let dir = std::env::temp_dir().join(format!("larp-manifest-test-{}-{nonce}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join(FILE);
++        write_whole(&path, &bytes).unwrap();
++        write_whole(&path, &twice).unwrap();
++        assert_eq!(std::fs::read(&path).unwrap(), twice);
++        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn only_32_hex_digit_keys_and_names_are_kept() {
++        let key = "0123456789abcdef0123456789abcdef";
++        let name = "fedcba9876543210fedcba9876543210";
++        assert_eq!(hex16(key).map(|b| to_hex(&b)).as_deref(), Some(key));
++        let mut entries = Entries::new();
++        assert!(note_into(&mut entries, key, name));
++        assert!(!note_into(&mut entries, key, name), "the same entry is no change");
++        for bad in [
++            "",
++            "abc",
++            "0123456789abcdef0123456789abcde",
++            "0123456789abcdef0123456789abcdef0",
++            "0123456789ABCDEF0123456789abcdef",
++            "0123456789abcdef0123456789abcdeg",
++            "0123456789abcdef0123456789abcdé",
++        ] {
++            assert_eq!(hex16(bad), None, "{bad:?}");
++            assert!(!note_into(&mut entries, bad, name));
++            assert!(!note_into(&mut entries, key, bad));
++        }
++        assert_eq!(entries.len(), 1);
++        assert_eq!(entries.get(&hex16(key).unwrap()).map(to_hex).as_deref(), Some(name));
++    }
++
++    /// A name with this run's own static sampler places (`super::samplers`)
++    /// is never kept: the next run would find this run's blob on disk under
++    /// it and pass over a pipeline whose name by then is another.
++    #[test]
++    fn a_name_of_this_runs_own_is_never_kept_and_drops_the_entry() {
++        let key = "0123456789abcdef0123456789abcdef";
++        let name = "fedcba9876543210fedcba9876543210";
++        let later = "00112233445566778899aabbccddeeff";
++        let mut entries = Entries::new();
++        assert!(!described_into(&mut entries, key, Some(name), true), "nothing to drop");
++        assert!(entries.is_empty());
++        assert!(described_into(&mut entries, key, Some(name), false));
++        assert!(!described_into(&mut entries, key, None, false), "no name leaves the entry");
++        assert_eq!(entries.get(&hex16(key).unwrap()).map(to_hex).as_deref(), Some(name));
++        // Described again under this run's own name: the older entry goes.
++        assert!(described_into(&mut entries, key, Some(later), true));
++        assert!(entries.is_empty());
++        assert!(!described_into(&mut entries, key, None, true));
++        assert!(!described_into(&mut entries, "not a key", Some(name), true));
++    }
++
++    #[test]
++    fn the_decision_passes_over_only_a_listed_blob_only_pipeline_on_disk() {
++        for mode in [Mode::Off, Mode::On, Mode::Verify] {
++            for warming in [false, true] {
++                for listed in [false, true] {
++                    for on_disk in [false, true] {
++                        let expected = match (mode, warming && listed && on_disk) {
++                            (Mode::On, true) => Warm::Skip,
++                            (Mode::Verify, true) => Warm::Verify,
++                            _ => Warm::Normal,
++                        };
++                        assert_eq!(
++                            warm_decision(mode, warming, listed, on_disk),
++                            expected,
++                            "{mode:?} warming={warming} listed={listed} on_disk={on_disk}"
++                        );
++                    }
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn the_switch_reads_off_verify_and_on() {
++        let mode = |value: Option<&str>| parse_mode(value.map(OsStr::new));
++        for off in ["0", "off", "OFF", " false ", "no", "No", "0\r"] {
++            assert_eq!(mode(Some(off)), Mode::Off, "{off:?}");
++        }
++        assert_eq!(mode(Some("verify")), Mode::Verify);
++        assert_eq!(mode(Some(" Verify")), Mode::Verify);
++        for on in [None, Some("1"), Some(""), Some(" "), Some("on"), Some("TRUE"), Some("yes")] {
++            assert_eq!(mode(on), Mode::On, "{on:?}");
++        }
++        // Not one of the words: warned of, and on.
++        for bogus in ["2", "disabled", "verify-all", "\"0\""] {
++            assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/samplers.rs b/crates/larp-gpu/src/pipeline/samplers.rs
+index 4d877c1..7077646 100644
+--- a/crates/larp-gpu/src/pipeline/samplers.rs
++++ b/crates/larp-gpu/src/pipeline/samplers.rs
+@@ -122,11 +122,41 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
+         name.extend((place as u32).to_le_bytes());
+         if TITLE.get(place) != Some(&w) {
+             name.extend(run().to_le_bytes());
++            RUN_OWN.set(true);
+         }
+     }
+     name
+ }
+ 
++thread_local! {
++    /// A name [`places`] made on this thread since [`take_run_own`] holds
++    /// this run's own number.
++    static RUN_OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Whether a name [`places`] made on this thread since the last call holds
++/// this run's own number: its blob is never read in a later run, which must
++/// not pass the pipeline over for it (`super::manifest`).
++pub(crate) fn take_run_own() -> bool {
++    RUN_OWN.replace(false)
++}
++
++/// What [`places`] puts in this run's names, for the identity of the
++/// pipelines' warm manifest (`super::manifest`): nothing where the order does
++/// not matter, the places of [`TITLE`] when [`prime`] made it whole, or this
++/// run's own places when it refused one.
++pub(crate) fn identity() -> &'static [u8] {
++    let Some(made) = MADE.get() else {
++        return b"unordered";
++    };
++    let made = made.lock().unwrap_or_else(|e| e.into_inner());
++    if made.samplers.starts_with(&TITLE) {
++        b"title places"
++    } else {
++        b"this run's places"
++    }
++}
++
+ /// A number of this run's own.
+ fn run() -> u128 {
+     static RUN: OnceLock<u128> = OnceLock::new();
+@@ -219,18 +249,28 @@ mod tests {
+     fn places_are_the_lists() {
+         let device = &crate::host::host().expect("a device").device;
+         if crate::host::on_wine() || !nvidia(device) {
++            assert_eq!(identity(), b"unordered");
+             eprintln!("not NVIDIA on native Windows, static samplers are not primed; skipped");
+             return;
+         }
++        assert_eq!(identity(), b"title places");
++        let _ = take_run_own();
+         for (i, w) in TITLE.iter().enumerate() {
+             let name = places(device, &[sampler(w)]);
+             assert_eq!(name, [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat());
++            assert!(!take_run_own(), "a listed sampler's place is every run's");
+         }
+         let mut other = TITLE[0];
+         other[4] = 0.25f32.to_bits();
+         let name = places(device, &[sampler(&other)]);
+         assert_eq!(name.len(), 14 + 4 + 16);
++        assert!(take_run_own(), "one not listed has this run's own");
++        assert!(!take_run_own(), "taken");
+         assert_eq!(name, places(device, &[sampler(&other)]));
++        assert!(take_run_own());
+         assert!(places(device, &[]).is_empty());
++        assert!(!take_run_own());
++        // Samplers made past the list leave the identity as it was.
++        assert_eq!(identity(), b"title places");
+     }
+ }
+diff --git a/crates/larp-gpu/src/shader_replace.rs b/crates/larp-gpu/src/shader_replace.rs
+index 00814b1..0ccf1ac 100644
+--- a/crates/larp-gpu/src/shader_replace.rs
++++ b/crates/larp-gpu/src/shader_replace.rs
+@@ -178,6 +178,64 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
+ /// Programs replaced without a translation (an interface from the layout and the file).
+ static WITHOUT: AtomicU64 = AtomicU64::new(0);
+ 
++/// What the folder [`open`] read holds, taken just before [`read`]: its path
++/// and every file of it and of its variant folders, by name and bytes
++/// ([`folder_identity`]).
++static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
++
++/// What identifies the replacements this run uses, for the pipelines' warm
++/// manifest (`pipeline::manifest`): whether they are switched off, whether
++/// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
++pub(crate) fn identity() -> [u8; 32] {
++    let mut hash = blake3::Hasher::new();
++    hash.update(&[u8::from(switched_off())]);
++    match FOLDER.get() {
++        None => {
++            hash.update(b"unopened");
++        }
++        Some(Err(why)) => {
++            hash.update(b"unread");
++            hash.update(why.as_bytes());
++        }
++        Some(Ok(_)) => {
++            hash.update(b"read");
++            hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
++        }
++    }
++    *hash.finalize().as_bytes()
++}
++
++/// The folder's path and its files and those of its variant folders
++/// ([`attach_variants`]), each by its path in the folder and its bytes, in
++/// sorted order; a file that does not read counts by its error's kind.
++fn folder_identity(dir: &Path) -> [u8; 32] {
++    let mut hash = blake3::Hasher::new();
++    let mut part = |bytes: &[u8]| {
++        hash.update(&(bytes.len() as u64).to_le_bytes());
++        hash.update(bytes);
++    };
++    part(dir.as_os_str().as_encoded_bytes());
++    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
++        let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
++        let Ok(entries) = std::fs::read_dir(&at) else {
++            part(format!("{sub}: none").as_bytes());
++            continue;
++        };
++        let mut names: Vec<_> =
++            entries.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name()).collect();
++        names.sort();
++        part(format!("{sub}: {}", names.len()).as_bytes());
++        for name in names {
++            part(name.as_encoded_bytes());
++            match std::fs::read(at.join(&name)) {
++                Ok(bytes) => part(&bytes),
++                Err(e) => part(format!("unreadable: {:?}", e.kind()).as_bytes()),
++            }
++        }
++    }
++    *hash.finalize().as_bytes()
++}
++
+ /// The programs whose replacement in use picks structures from the view heap, by hash.
+ static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
+ 
+@@ -228,7 +286,11 @@ pub fn open() -> Result<(), String> {
+                 );
+                 return Ok(HashMap::new());
+             }
+-            folder().and_then(|dir| read(&dir).map(compact))
++            folder().and_then(|dir| {
++                // Before the files load: an edit while reading changes this, so it fails closed.
++                let _ = READ_IDENTITY.set(folder_identity(&dir));
++                read(&dir).map(compact)
++            })
+         })
+         .as_ref()
+         .map(|_| ())
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 718743b..8353766 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -113,6 +113,8 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_WINE_NO_SPARSE` | `0`, `1` | `1` under Wine, `0` elsewhere | No reserved (tiled) buffers: ray tracing structure memory, the positions pool and streamed geometry buffers are made whole. Works around an NVIDIA driver GPU VA mapping failure under Proton + vkd3d-proton (`intermapRegisterDmaMapping: Failed to insert new mapping node`) that took the whole PC down. `0` = keep reserved buffers. |
+ | `LARP_PIPELINE_CACHE_DIR` | `<folder>` | unset (`pipelines\` under `LARP_CACHE_DIR`) | Folder for the compiled pipeline cache only (`blobs-windows-v1-*`, `created-pipelines.bin`, `created-shaders.bin`, `quad-pipelines.txt`), e.g. on another drive; everything else stays under `LARP_CACHE_DIR`. Created if missing. Also `pipeline_cache_dir = <folder>` in `data\<title id>\settings.ini`; the variable wins over the file. A folder that cannot be created (or is inside the larp source tree) is reported with one warning and the default is used. Moving the folder does not move existing files: copy them, or the pipelines are compiled again. |
+ | `LARP_PIPELINE_BLOBS` | `0`, `1` | `1` | `0` keeps no compiled pipelines on disk (`pipelines\blobs-*`) and loads none from there: every pipeline is compiled anew each run, while the lists of earlier runs' pipelines are kept. A workaround for corruption from cached blobs under Wine with Mesa RADV (#732). |
++| `LARP_WARM_MANIFEST` | `0`, `off`, `false`, `no` to disable; `verify` | on | Keeps `warm-manifest-v1.bin` beside the compiled pipelines (`pipelines\blobs-*\`): for each pipeline compiled in an earlier run of the same build, the name of its file there, so the next start skips a pipeline whose file is already on disk without translating its shaders first. Only used with the compiled pipelines kept on disk (`LARP_PIPELINE_BLOBS=1` and a folder for them). Another larp build, driver, D3D12 runtime, replacement shaders, translation setting, or any other `LARP_`/`VKD3D_` setting except runtime-only ones (`LARP_LOG`, `LARP_PRELOAD*`, `LARP_KEEP_*`, `LARP_QUAD_PREWARM`, ...) starts a new manifest by itself. `verify` translates each such pipeline anyway, warns of any entry naming a different file, and replaces it. |
++| `LARP_PIPELINE_BLOBS_MEMORY_MB` | `<MiB>`, `0` to disable | `1024` | Cap on the compiled pipelines kept in memory for the current run when there is no folder for them on disk (the native adapter or driver identity is unavailable); the oldest are dropped first and compiled again if asked for. `0` keeps none. Has no effect while they are kept on disk. |
+ | `LARP_PIPELINE_WAIT_MS` | `<ms>` (e.g. `8`) | `0` (off) | Opt-in per-frame wait budget (ms) for non-lasting graphics pipelines to eliminate shader-compilation hitches while driving. |
+ | `LARP_QUAD_VARIANT_WAIT` | `1` | off | A draw waits for its quad mask variant being made, as before. Off: drawn with its base pipeline until the workers have made it (a few frames, the first time), instead of the title's thread making it (up to seconds). |
+ | `LARP_KEEP_WORLD_LOAD` | `0`, `1` | `0` (off) | Opt-in. `1` keeps the pipelines the title creates during its world's load (after the menu's hold, before its render phases are built). Without it, one nothing has asked for yet is made and released, or skipped, and the world's first frames make it again at its draws (139 in the first second of one run, a 1.6 s frame at world entry). Only while larp's detour of the title's render-phase build is placed (it closes the window); the window also closes 10 minutes after the hold. At most 256 are kept, and none once Windows commit headroom falls below 4 GiB (the floor that also pauses `LARP_KEEP_DRAWN_PIPELINES` and the quad mask variants' retention). |
+diff --git a/docs/troubleshooting-and-crashes.md b/docs/troubleshooting-and-crashes.md
+index 0459227..11177e2 100644
+--- a/docs/troubleshooting-and-crashes.md
++++ b/docs/troubleshooting-and-crashes.md
+@@ -151,6 +151,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
+   - The log (`logs\play.log`) now tells you exactly: search `controls.ini` — either `loaded custom controls.ini path=... entries=N` or `no controls.ini found (default keybinds in use)` listing every path searched. Put `controls.ini` next to `options.ini` (the `Larp\` folder root), or set `LARP_CONTROLS_INI` to its full path. In-game, **F10 → Controls** (v1.1.3+) edits and saves it live.
+ - **Pipelines Compile Again on Every Launch (Same Version):**
+   - Check the release's **Shader/pipeline cache** label first (NONE updates never recompile). If it still recompiles: (1) you are launching from a different folder than last time — `cache\` lives in the `Larp\` folder, so don't alternate between two extracts; (2) something deletes `cache\` (antivirus cleanup, extracting updates over the folder with "delete extra files"); (3) you updated across a FULL-cache release. Copy `cache\` + `data\` + `game-dir.txt` when moving folders.
++- **Pipelines That Were Compiled Before Hitch on First Use Again (Suspect Warm Manifest):**
++  - The start skips pipelines whose compiled file is already on disk using `warm-manifest-v1.bin` in `cache\pipelines\blobs-...\` (or under `LARP_PIPELINE_CACHE_DIR`). It is rebuilt by itself for a new larp build, driver, D3D12 runtime, replacement shaders, translation setting, or any other `LARP_`/`VKD3D_` setting except runtime-only ones (`LARP_LOG`, `LARP_PRELOAD*`, `LARP_KEEP_*`, `LARP_QUAD_PREWARM`, ...), and an entry whose file is missing is compiled as usual. If you still suspect it, close larp and delete just `warm-manifest-v1.bin` (the next start translates every listed pipeline once and writes it again), or run once with `LARP_WARM_MANIFEST=verify` and look for `pipeline warm manifest: an entry names another blob` in `play.log`. `LARP_WARM_MANIFEST=0` turns it off. Do not delete the rest of `cache\` for this.
+ - **Stuck in First-Person View After an Update:**
+   - It's a saved setting, not your save file: press **F7** to toggle it back, or set `first_person = off` in `data\7952987A\settings.ini` (F10 → Picture → *First-person view* also shows its state). An accidental F7 press is the usual cause.
+ - **Pixelated / Blocky Shadows (Worse Above 1080p):**

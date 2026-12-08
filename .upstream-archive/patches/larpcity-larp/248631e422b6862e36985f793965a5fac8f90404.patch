@@ -1,0 +1,304 @@
+diff --git a/crates/larp-hle/src/mapmouse.rs b/crates/larp-hle/src/mapmouse.rs
+index 794894a..b8edbc3 100644
+--- a/crates/larp-hle/src/mapmouse.rs
++++ b/crates/larp-hle/src/mapmouse.rs
+@@ -19,6 +19,11 @@
+ //! - a middle click presses X, a right click B (back), the side buttons LB
+ //!   and RB.
+ //!
++//! `LARP_MAP_MOUSE=wheel` keeps only the wheel: the mouse is not let go, no
++//! cursor shows, moving the mouse does nothing on the map, the map is moved
++//! with the keys, and each wheel notch zooms as a trigger press does. The
++//! buttons keep their pad buttons, as in play (LMB / RMB: the triggers).
++//!
+ //! Hooks: `MapInputHandler` update / bind / unbind / destructor (which
+ //! handler is live), the call that fetches the handler's `MapCam` (where the
+ //! cursor, drag and zoom are applied, on the title's own map thread), and
+@@ -99,8 +104,37 @@ fn var_is(name: &str, value: &str) -> bool {
+     std::env::var(name).is_ok_and(|v| v.trim() == value)
+ }
+ 
++/// What the mouse does on the world map (`LARP_MAP_MOUSE`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum MapMouse {
++    /// `0`: nothing; the map is left to the keys.
++    Off,
++    /// `wheel`: only the wheel, which zooms as the triggers do. The mouse stays
++    /// captured (no cursor), its buttons press what they press in play, and
++    /// the map is moved with the keys.
++    Wheel,
++    /// Anything else: cursor, click, drag and wheel.
++    Full,
++}
++
++fn map_mouse(value: Option<&str>) -> MapMouse {
++    match value.map(str::trim) {
++        Some("0") => MapMouse::Off,
++        Some(v) if v.eq_ignore_ascii_case("wheel") => MapMouse::Wheel,
++        _ => MapMouse::Full,
++    }
++}
++
++static MODE: LazyLock<MapMouse> =
++    LazyLock::new(|| map_mouse(std::env::var("LARP_MAP_MOUSE").ok().as_deref()));
+ static ON: LazyLock<bool> =
+-    LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && !var_is("LARP_MAP_MOUSE", "0"));
++    LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && *MODE != MapMouse::Off);
++
++/// Whether the map takes only the wheel (`LARP_MAP_MOUSE=wheel`): the mouse
++/// is not let go when the map opens.
++pub(crate) fn wheel_only() -> bool {
++    *ON && *MODE == MapMouse::Wheel
++}
+ static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_WHEEL_INVERT", "1"));
+ static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_DRAG_INVERT", "1"));
+ static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
+@@ -858,20 +892,41 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
+             _ => {}
+         },
+         wm::WM_MOUSEWHEEL => {
+-            let delta = i32::from(((wparam >> 16) & 0xffff) as i16);
+-            let delta = if *WHEEL_INVERT { -delta } else { delta };
+-            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+-            if ZOOM_OK.load(Ordering::Relaxed) {
++            let delta = wheel_delta(wparam, *WHEEL_INVERT);
++            let wheel_only = *MODE == MapMouse::Wheel;
++            if !wheel_only {
++                CURSOR_ACTIVE.store(true, Ordering::Relaxed);
++            }
++            if ZOOM_OK.load(Ordering::Relaxed) && !wheel_only {
+                 WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
+-            } else if delta != 0 {
+-                // No zoom call: the triggers zoom, one notch a press.
+-                ui.push(if delta > 0 { Press::RightTrigger } else { Press::LeftTrigger }, now);
++            } else if let Some(press) = wheel_press(delta) {
++                // No zoom call, or no cursor to zoom around (wheel only): the
++                // triggers zoom.
++                ui.push(press, now);
+             }
+         }
+         _ => {}
+     }
+ }
+ 
++/// A `WM_MOUSEWHEEL`'s turn (its `wparam`'s high word: 120 a notch, up
++/// positive), the other way round with `invert` (`LARP_MAP_WHEEL_INVERT=1`).
++fn wheel_delta(wparam: usize, invert: bool) -> i32 {
++    let delta = i32::from(((wparam >> 16) & 0xffff) as i16);
++    if invert { -delta } else { delta }
++}
++
++/// The trigger a wheel turn presses where the wheel zooms by presses (no zoom
++/// call, or `LARP_MAP_MOUSE=wheel`): the right one (in) up, the left one
++/// (out) down; one press a message, however many notches it holds.
++fn wheel_press(delta: i32) -> Option<Press> {
++    match delta.signum() {
++        1 => Some(Press::RightTrigger),
++        -1 => Some(Press::LeftTrigger),
++        _ => None,
++    }
++}
++
+ /// The window lost the focus: no button-up messages are coming.
+ pub(crate) fn on_focus_lost() {
+     let mut ui = lock(&UI);
+@@ -1013,6 +1068,48 @@ pub unsafe fn install(base: usize) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn map_mouse_is_full_unless_set_to_0_or_wheel() {
++        assert_eq!(map_mouse(None), MapMouse::Full);
++        assert_eq!(map_mouse(Some("")), MapMouse::Full);
++        assert_eq!(map_mouse(Some("1")), MapMouse::Full);
++        assert_eq!(map_mouse(Some(" 0 ")), MapMouse::Off);
++        assert_eq!(map_mouse(Some("wheel")), MapMouse::Wheel);
++        assert_eq!(map_mouse(Some("Wheel ")), MapMouse::Wheel);
++    }
++
++    #[test]
++    fn a_wheel_message_presses_one_trigger_by_the_way_it_turns() {
++        // A `WM_MOUSEWHEEL`'s wparam: the turn in the high word, the keys and
++        // buttons held in the low one.
++        let wparam = |delta: i16| usize::from(delta as u16) << 16;
++        assert_eq!(wheel_delta(wparam(120), false), 120);
++        assert_eq!(wheel_delta(wparam(-120), false), -120);
++        assert_eq!(wheel_delta(wparam(120) | 0x0001, false), 120); // MK_LBUTTON held
++        // Several notches in one message, and part of one (a fine wheel).
++        assert_eq!(wheel_delta(wparam(360), false), 360);
++        assert_eq!(wheel_delta(wparam(-30), false), -30);
++        // `LARP_MAP_WHEEL_INVERT=1` turns them round.
++        assert_eq!(wheel_delta(wparam(120), true), -120);
++        assert_eq!(wheel_delta(wparam(-240), true), 240);
++        // Up presses the right trigger (in), down the left one (out; in an
++        // interior's view that takes the map back out, as on a pad); one
++        // press a message, whatever its size; no turn, no press.
++        assert_eq!(wheel_press(120), Some(Press::RightTrigger));
++        assert_eq!(wheel_press(360), Some(Press::RightTrigger));
++        assert_eq!(wheel_press(30), Some(Press::RightTrigger));
++        assert_eq!(wheel_press(-120), Some(Press::LeftTrigger));
++        assert_eq!(wheel_press(-240), Some(Press::LeftTrigger));
++        assert_eq!(wheel_press(0), None);
++        // A press pushed again while its pulse runs starts that pulse again:
++        // quick turns hold the trigger, they do not queue presses.
++        let mut ui = Ui::new();
++        ui.push(Press::RightTrigger, 0);
++        ui.push(Press::RightTrigger, 10);
++        assert_eq!(ui.pulses.len(), 1);
++        assert_eq!(ui.pulses[0].start_us, 10);
++    }
++
+     #[test]
+     fn virtual_hud_map_hover_uses_output_coordinates() {
+         assert_eq!(map_stage_to_output([1920.0, 1080.0], (5160, 2160), (3440, 1440)), [1720.0, 720.0]);
+diff --git a/crates/larp-hle/src/modules/gameinput/mouse.rs b/crates/larp-hle/src/modules/gameinput/mouse.rs
+index 628db1e..b27ab46 100644
+--- a/crates/larp-hle/src/modules/gameinput/mouse.rs
++++ b/crates/larp-hle/src/modules/gameinput/mouse.rs
+@@ -12,7 +12,9 @@
+ //! - While captured, the OS cursor is centre-locked (`ClipCursor` 1×1) so relative
+ //!   Raw Input look does not stall at the window edges (#1063)
+ //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
+-//!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes
++//!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
++//!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
++//!   zooms and the buttons press what they press in play
+ 
+ use std::collections::HashMap;
+ use std::path::{Path, PathBuf};
+@@ -2054,6 +2056,44 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
+     }
+ }
+ 
++/// What the open world map does with a window message: whether the mouse is
++/// let go for it (and taken back once the map closes), and whether the
++/// message goes to the map (`crate::mapmouse`) instead of the play handling.
++#[cfg(windows)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct MapRoute {
++    let_go: bool,
++    to_map: bool,
++}
++
++/// [`MapRoute`] of `message` while the map is open. With
++/// `LARP_MAP_MOUSE=wheel` (`wheel_only`) the mouse is never let go and the
++/// map gets the wheel alone: moves, raw input and the buttons stay on the
++/// captured path, as in play.
++#[cfg(windows)]
++fn map_route(wheel_only: bool, message: u32) -> MapRoute {
++    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
++    if wheel_only {
++        return MapRoute {
++            let_go: false,
++            to_map: message == wm::WM_MOUSEWHEEL,
++        };
++    }
++    let to_map = matches!(
++        message,
++        wm::WM_MOUSEMOVE
++            | wm::WM_LBUTTONDOWN
++            | wm::WM_LBUTTONUP
++            | wm::WM_RBUTTONDOWN
++            | wm::WM_RBUTTONUP
++            | wm::WM_MBUTTONDOWN
++            | wm::WM_MBUTTONUP
++            | wm::WM_XBUTTONDOWN
++            | wm::WM_MOUSEWHEEL
++    );
++    MapRoute { let_go: true, to_map }
++}
++
+ #[cfg(windows)]
+ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
+     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+@@ -2104,22 +2144,12 @@ pub fn handle_window_message(
+         crate::mapmouse::is_map_active()
+     };
+     if on_map {
+-        if CAPTURED.load(Ordering::Relaxed) {
++        let route = map_route(crate::mapmouse::wheel_only(), message);
++        if route.let_go && CAPTURED.load(Ordering::Relaxed) {
+             set_capture(hwnd, false);
+             MAP_RELEASED.store(true, Ordering::Relaxed);
+         }
+-        if matches!(
+-            message,
+-            wm::WM_MOUSEMOVE
+-                | wm::WM_LBUTTONDOWN
+-                | wm::WM_LBUTTONUP
+-                | wm::WM_RBUTTONDOWN
+-                | wm::WM_RBUTTONUP
+-                | wm::WM_MBUTTONDOWN
+-                | wm::WM_MBUTTONUP
+-                | wm::WM_XBUTTONDOWN
+-                | wm::WM_MOUSEWHEEL
+-        ) {
++        if route.to_map {
+             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+             return false;
+         }
+@@ -2802,6 +2832,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
+         (0.0, 0.0)
+     } else if !rs_mouse_held && crate::mousehook::camera_live() {
+         (0.0, 0.0)
++    } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
++        // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
++        (0.0, 0.0)
+     } else {
+         smooth_mouse_stick(dx, dy, sens, invert_y)
+     };
+@@ -3057,6 +3090,41 @@ mod tests {
+         assert!((effective_look_sensitivity(0.8, 0.5, true) - 0.4).abs() < 1e-6);
+     }
+ 
++    #[cfg(windows)]
++    #[test]
++    fn on_the_map_the_wheel_mode_keeps_the_mouse_and_gives_the_map_the_wheel_alone() {
++        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
++        let buttons = [
++            wm::WM_LBUTTONDOWN,
++            wm::WM_LBUTTONUP,
++            wm::WM_RBUTTONDOWN,
++            wm::WM_RBUTTONUP,
++            wm::WM_MBUTTONDOWN,
++            wm::WM_MBUTTONUP,
++            wm::WM_XBUTTONDOWN,
++            wm::WM_XBUTTONUP,
++        ];
++        // `LARP_MAP_MOUSE=wheel`: the wheel goes to the map and only there
++        // (the play handling, which makes D-pad presses of it, never sees it).
++        assert_eq!(map_route(true, wm::WM_MOUSEWHEEL), MapRoute { let_go: false, to_map: true });
++        // Moves, raw input, the buttons and the focus stay on the captured
++        // path, as in play. The mouse is never let go, so nothing is taken
++        // back when the map closes.
++        for m in [wm::WM_MOUSEMOVE, wm::WM_INPUT, wm::WM_KILLFOCUS, wm::WM_SETFOCUS, wm::WM_ACTIVATE]
++            .into_iter()
++            .chain(buttons)
++        {
++            assert_eq!(map_route(true, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
++        }
++        // The full map mouse, as before: let go, and the map takes the moves,
++        // the buttons (not an X button's up) and the wheel.
++        for m in [wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL].into_iter().chain(buttons) {
++            let to_map = m != wm::WM_XBUTTONUP;
++            assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
++        }
++        assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
++    }
++
+     #[test]
+     fn discard_motion_clears_armed_aiming_so_look_sensitivity_stays_at_the_base() {
+         ARMED_AIMING.store(true, Ordering::Relaxed);
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 4aeb92f..ec1a9e0 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -83,7 +83,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_ADS_SENS` | `0.1`-`2.0` | `1.0` | Look sensitivity multiplier while aiming a weapon on foot, stick and direct camera (`ads_sensitivity`). Needs build 1.0.2.1. |
+ | `LARP_STICK_DRAG_RANGE` | `50`-`5000` | `400` | Mouse counts from center to a full stick for the puzzle drag keys (`stick_drag_range`; keys `left_stick_drag` / `right_stick_drag`). |
+ | `LARP_FLIGHT_MOUSE` | `1` to enable | off | In an aircraft's pilot seat, with flight keys bound (`flight_*`), the mouse flies pitch / roll instead of turning the camera (`flight_mouse`). Needs build 1.0.2.1. |
+-| `LARP_MAP_MOUSE` | `0` to disable | on (mouse & keyboard) | Mouse on the world map: click = waypoint, drag = pan, wheel = zoom, right click = back. |
++| `LARP_MAP_MOUSE` | `0` to disable, `wheel` for the wheel only | on (mouse & keyboard) | Mouse on the world map: click = waypoint, drag = pan, wheel = zoom, right click = back. `wheel`: the mouse stays captured on the map (no cursor; moving it does nothing there), the map is moved with the keys, each wheel notch zooms as a trigger press does, and the buttons keep their usual pad buttons (LMB / RMB are the triggers, which zoom too). |
+ | `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F10` `first_person` row and `F7` in game). Game build 1.0.2.1 only. |
+ | `LARP_PERF_OVERLAY` | `1` (any non-empty value except `0`) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. |
+ | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |

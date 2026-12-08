@@ -1,0 +1,880 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index aa1b70b..3caeab4 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -753,7 +753,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
+     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
+     let settings = storage.with_file_name("settings.ini");
+     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
+-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 14] = [
++    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 17] = [
+         ("controls", "LARP_CONTROLS", |v| match v {
+             "mnk" => Some("mnk"),
+             "pad" => Some("pad"),
+@@ -770,6 +770,30 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
+             "1" => Some("1"),
+             _ => None,
+         }),
++        ("ds_lightbar", "LARP_DS_LIGHTBAR", |v| match v {
++            "off" => Some("off"),
++            "blue" => Some("blue"),
++            "red" => Some("red"),
++            "amber" => Some("amber"),
++            "magenta" => Some("magenta"),
++            "white" => Some("white"),
++            _ => None,
++        }),
++        ("ds_haptics", "LARP_DS_HAPTICS", |v| match v {
++            "0" => Some("0"),
++            "1" => Some("1"),
++            _ => None,
++        }),
++        ("haptics_gain", "LARP_HAPTICS_GAIN_DB", |v| match v {
++            "0" => Some("0"),
++            "4" => Some("4"),
++            "6" => Some("6"),
++            "8" => Some("8"),
++            "10" => Some("10"),
++            "12" => Some("12"),
++            "14" => Some("14"),
++            _ => None,
++        }),
+         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
+         ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
+         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 9621e1c..6632733 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -81,6 +81,43 @@ pub fn install_dualsense_triggers() {
+     }
+ }
+ 
++/// Updates the DualSense LED light bar colour live from the F10 menu
++/// (`None` or `"dynamic"` returns control to the title's live light bar).
++pub fn set_dualsense_lightbar(spec: Option<&str>) {
++    playstation::set_live_lightbar(spec);
++}
++
++/// Toggles USB PadHaptics live from the F10 menu when the mixer hook is active.
++/// Returns `false` if haptics was disabled at startup and requires a restart.
++pub fn set_dualsense_haptics(mode: &str) -> bool {
++    #[cfg(windows)]
++    {
++        haptics::set_live_mode(mode)
++    }
++    #[cfg(not(windows))]
++    {
++        let _ = mode;
++        false
++    }
++}
++
++/// Whether the PadHaptics mixer hook is installed for live toggling.
++pub fn dualsense_haptics_live() -> bool {
++    #[cfg(windows)]
++    {
++        haptics::is_hooked()
++    }
++    #[cfg(not(windows))]
++    {
++        false
++    }
++}
++
++/// Updates the USB PadHaptics actuator gain live in dB from the F10 menu.
++pub fn set_dualsense_haptics_gain_db(db: f32) {
++    haptics::set_gain_db(db);
++}
++
+ /// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
+ /// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
+ /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
+diff --git a/crates/larp-hle/src/modules/gameinput/haptics.rs b/crates/larp-hle/src/modules/gameinput/haptics.rs
+index 5d749b5..3d775ea 100644
+--- a/crates/larp-hle/src/modules/gameinput/haptics.rs
++++ b/crates/larp-hle/src/modules/gameinput/haptics.rs
+@@ -72,6 +72,7 @@ static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
+ static HOOKED: AtomicBool = AtomicBool::new(false);
+ static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
+ static ACTIVE: AtomicBool = AtomicBool::new(false);
++static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
+ static STOPPING: AtomicBool = AtomicBool::new(false);
+ static LOG: AtomicBool = AtomicBool::new(false);
+ static DESCRIBED: AtomicBool = AtomicBool::new(false);
+@@ -343,12 +344,73 @@ fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
+ /// on USB replug instead of waiting out the 3-second retry sleep.
+ #[cfg(windows)]
+ pub(super) fn on_playstation_connected() {
+-    if HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
++    if HOOKED.load(Ordering::Acquire)
++        && !STOPPING.load(Ordering::Acquire)
++        && !LIVE_DISABLED.load(Ordering::Acquire)
++    {
+         start_player();
+         wake_player();
+     }
+ }
+ 
++/// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
++pub(super) fn set_gain_db(db: f32) {
++    if !db.is_finite() {
++        return;
++    }
++    let linear = 10f32.powf(db.clamp(-24.0, 24.0) / 20.0);
++    GAIN.store(linear.to_bits(), Ordering::Relaxed);
++}
++
++/// Whether the PadHaptics mixer hook is installed (so live toggling is available).
++#[cfg(windows)]
++pub(super) fn is_hooked() -> bool {
++    HOOKED.load(Ordering::Acquire)
++}
++
++/// Applies a live USB PadHaptics mode (`"0"`, `"1"`, or `"auto"`) from the F10
++/// menu. Returns `true` if applied immediately, or `false` if the mixer hook
++/// was disabled at startup (requires restart).
++#[cfg(windows)]
++pub(super) fn set_live_mode(mode: &str) -> bool {
++    if !HOOKED.load(Ordering::Acquire) || STOPPING.load(Ordering::Acquire) {
++        return false;
++    }
++    match parse_haptics_setting(Some(mode)) {
++        HapticsSetting::Off => {
++            LIVE_DISABLED.store(true, Ordering::Release);
++            ACTIVE.store(false, Ordering::Release);
++            if let Some(ring) = lock().as_mut() {
++                ring.clear();
++            }
++        }
++        HapticsSetting::ForceOn => {
++            LIVE_DISABLED.store(false, Ordering::Release);
++            if PLAYER_STARTED.load(Ordering::Acquire) {
++                ACTIVE.store(true, Ordering::Release);
++            } else {
++                start_player();
++            }
++        }
++        HapticsSetting::Auto => {
++            LIVE_DISABLED.store(false, Ordering::Release);
++            if super::playstation::present() {
++                if PLAYER_STARTED.load(Ordering::Acquire) {
++                    ACTIVE.store(true, Ordering::Release);
++                } else {
++                    start_player();
++                }
++            } else {
++                ACTIVE.store(false, Ordering::Release);
++                if let Some(ring) = lock().as_mut() {
++                    ring.clear();
++                }
++            }
++        }
++    }
++    true
++}
++
+ /// Stops ring capture and signals the WASAPI player thread to stop on exit.
+ /// Safe and idempotent when called repeatedly or when haptics was never started.
+ #[cfg(windows)]
+@@ -370,6 +432,7 @@ pub(super) fn player_started_for_test() -> bool {
+ pub(super) fn reset_for_test() {
+     STOPPING.store(false, Ordering::Release);
+     ACTIVE.store(false, Ordering::Release);
++    LIVE_DISABLED.store(false, Ordering::Release);
+ }
+ 
+ /// Puts the hook in front of the mixer's output step and starts the player
+@@ -863,4 +926,21 @@ mod tests {
+         assert_eq!(parse_haptics_setting(Some("1 ")), HapticsSetting::ForceOn);
+         assert_eq!(parse_haptics_setting(Some(" true ")), HapticsSetting::ForceOn);
+     }
++
++    #[test]
++    fn live_gain_updates_linear_scale_and_clamps() {
++        set_gain_db(0.0);
++        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.0).abs() < 1e-5);
++        set_gain_db(6.0);
++        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.995_262).abs() < 1e-4);
++        set_gain_db(100.0);
++        let max_scale = 10f32.powf(24.0 / 20.0);
++        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - max_scale).abs() < 1e-4);
++        set_gain_db(-100.0);
++        let min_scale = 10f32.powf(-24.0 / 20.0);
++        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
++        set_gain_db(f32::NAN);
++        set_gain_db(f32::INFINITY);
++        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
++    }
+ }
+diff --git a/crates/larp-hle/src/modules/gameinput/playstation.rs b/crates/larp-hle/src/modules/gameinput/playstation.rs
+index 5328e46..c5353cd 100644
+--- a/crates/larp-hle/src/modules/gameinput/playstation.rs
++++ b/crates/larp-hle/src/modules/gameinput/playstation.rs
+@@ -252,6 +252,9 @@ fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
+     if s.eq_ignore_ascii_case("off") {
+         return Some([0, 0, 0]);
+     }
++    if s.eq_ignore_ascii_case("blue") {
++        return Some(LIGHTBAR_DEFAULT);
++    }
+     if s.eq_ignore_ascii_case("red") {
+         return Some(title_presets::LIGHTBAR_RED);
+     }
+@@ -470,13 +473,53 @@ const IMAGE_MAX: usize = 0xb06c200;
+ /// own colour, or `LARP_DS_LIGHTBAR`'s.
+ static TITLE_LIGHTBAR: std::sync::Mutex<Option<[u8; 3]>> = std::sync::Mutex::new(None);
+ 
+-/// The light bar to show: `LARP_DS_LIGHTBAR` when set, else the title's.
++/// Optional live override set from the F10 settings menu:
++/// - `None`: no menu override yet (follow `LARP_DS_LIGHTBAR` env, else title)
++/// - `Some(None)`: menu explicitly picked `dynamic` (follow title)
++/// - `Some(Some(rgb))`: menu picked a fixed color (or `off`)
++static LIVE_LIGHTBAR: std::sync::Mutex<Option<Option<[u8; 3]>>> = std::sync::Mutex::new(None);
++
++/// Updates the DualSense light bar live from the F10 settings menu (`None` or
++/// `"dynamic"` returns control to the title's live PS5 light bar effects).
++pub(super) fn set_live_lightbar(spec: Option<&str>) {
++    let parsed = spec.and_then(|s| {
++        let s = s.trim();
++        if s.is_empty() || s.eq_ignore_ascii_case("dynamic") {
++            None
++        } else {
++            parse_lightbar_color(s)
++        }
++    });
++    if parsed.is_none() {
++        let mut title = TITLE_LIGHTBAR
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        if title.is_none() {
++            *title = Some(LIGHTBAR_DEFAULT);
++        }
++    }
++    *LIVE_LIGHTBAR
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
++}
++
++/// The light bar to show: live F10 override when chosen, else `LARP_DS_LIGHTBAR`,
++/// else the title's live PS5 light bar colour.
+ pub(super) fn lightbar() -> Option<[u8; 3]> {
+-    configured_lightbar().or_else(|| {
+-        *TITLE_LIGHTBAR
++    let live = *LIVE_LIGHTBAR
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner);
++    match live {
++        Some(Some(rgb)) => Some(rgb),
++        Some(None) => *TITLE_LIGHTBAR
+             .lock()
+-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+-    })
++            .unwrap_or_else(std::sync::PoisonError::into_inner),
++        None => configured_lightbar().or_else(|| {
++            *TITLE_LIGHTBAR
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner)
++        }),
++    }
+ }
+ 
+ /// The colour the PS5 build puts back with a type 2 effect on the light bar.
+@@ -2340,20 +2383,54 @@ mod tests {
+     fn lightbar_color_parser_supports_off_and_named_presets() {
+         assert_eq!(parse_lightbar_color("off"), Some([0, 0, 0]));
+         assert_eq!(parse_lightbar_color(" OFF "), Some([0, 0, 0]));
++        assert_eq!(parse_lightbar_color("blue"), Some(LIGHTBAR_DEFAULT));
+         assert_eq!(parse_lightbar_color("#FF0080"), Some([0xFF, 0x00, 0x80]));
+         assert_eq!(parse_lightbar_color("red "), Some(title_presets::LIGHTBAR_RED));
+         assert_eq!(parse_lightbar_color("invalid"), None);
+     }
+ 
++    static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
++
++    #[test]
++    fn live_lightbar_override_updates_and_returns_to_dynamic() {
++        let _guard = STATE_LOCK
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        struct Reset;
++        impl Drop for Reset {
++            fn drop(&mut self) {
++                *LIVE_LIGHTBAR
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
++                *TITLE_LIGHTBAR
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
++            }
++        }
++        let _reset = Reset;
++
++        set_live_lightbar(Some("off"));
++        assert_eq!(lightbar(), Some([0, 0, 0]));
++        set_live_lightbar(Some("magenta"));
++        assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_MAGENTA));
++        set_live_lightbar(Some("blue"));
++        assert_eq!(lightbar(), Some(LIGHTBAR_DEFAULT));
++        set_live_lightbar(Some("dynamic"));
++        assert_eq!(lightbar(), Some(LIGHTBAR_DEFAULT));
++        *TITLE_LIGHTBAR
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner) =
++            Some(title_presets::LIGHTBAR_RED);
++        assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
++    }
++
+     #[cfg(windows)]
+     #[test]
+     fn shutdown_is_idempotent_uninitialized_and_through_disconnect_with_active_trigger() {
+-        use std::sync::Mutex;
+         use std::sync::atomic::Ordering;
+         use std::time::{Duration, Instant};
+ 
+-        static LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+-        let _guard = LIFECYCLE_LOCK
++        let _guard = STATE_LOCK
+             .lock()
+             .unwrap_or_else(std::sync::PoisonError::into_inner);
+ 
+diff --git a/crates/larp-hle/src/settings/extra.rs b/crates/larp-hle/src/settings/extra.rs
+index d6e01c8..c4b8c39 100644
+--- a/crates/larp-hle/src/settings/extra.rs
++++ b/crates/larp-hle/src/settings/extra.rs
+@@ -69,6 +69,40 @@ pub(super) const STARTS: &[Start] = &[
+         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+         first: Some("LARP_DS_TRIGGERS"),
+     },
++    Start {
++        key: "ds_lightbar",
++        store: Store::Menu,
++        values: &[
++            ("dynamic", "look.lightbar.dynamic"),
++            ("off", "menu.choice.off"),
++            ("blue", "look.lightbar.blue"),
++            ("red", "look.lightbar.red"),
++            ("amber", "look.lightbar.amber"),
++            ("magenta", "look.lightbar.magenta"),
++            ("white", "look.lightbar.white"),
++        ],
++        first: Some("LARP_DS_LIGHTBAR"),
++    },
++    Start {
++        key: "ds_haptics",
++        store: Store::Menu,
++        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
++        first: Some("LARP_DS_HAPTICS"),
++    },
++    Start {
++        key: "haptics_gain",
++        store: Store::Menu,
++        values: &[
++            ("8", "+8 dB"),
++            ("0", "0 dB"),
++            ("4", "+4 dB"),
++            ("6", "+6 dB"),
++            ("10", "+10 dB"),
++            ("12", "+12 dB"),
++            ("14", "+14 dB"),
++        ],
++        first: Some("LARP_HAPTICS_GAIN_DB"),
++    },
+     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
+     Start {
+         key: "fg_backend",
+@@ -295,6 +329,27 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
+         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+         return;
+     }
++    if o.key == "ds_lightbar" {
++        crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
++        println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
++        return;
++    }
++    if o.key == "ds_haptics" {
++        let now = crate::modules::gameinput::set_dualsense_haptics(value);
++        println!(
++            "settings       menu: ds_haptics -> {}{}",
++            name(o.values[to].1),
++            if now { "" } else { " at the next start" }
++        );
++        return;
++    }
++    if o.key == "haptics_gain" {
++        if let Ok(db) = value.parse::<f32>() {
++            crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
++        }
++        println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
++        return;
++    }
+     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+ }
+ 
+diff --git a/crates/larp-hle/src/settings/look.rs b/crates/larp-hle/src/settings/look.rs
+index 8a9db65..fda09b3 100644
+--- a/crates/larp-hle/src/settings/look.rs
++++ b/crates/larp-hle/src/settings/look.rs
+@@ -90,7 +90,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
+             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+             ("look.section.vehicle", &["*keyboard_driving"]),
+-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers"]),
++            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+         ],
+     ),
+     (
+@@ -756,7 +756,12 @@ fn view(s: &State) -> View {
+         Some(&Item::Start(i)) => {
+             let o = &super::extra::STARTS[i];
+             let at = super::extra::current(s, i);
+-            let mut notes = if matches!(o.key, "display_mode" | "graphics_preset") || o.key.starts_with("panel_") {
++            let mut notes = if matches!(
++                o.key,
++                "display_mode" | "graphics_preset" | "ds_lightbar" | "haptics_gain"
++            ) || o.key.starts_with("panel_")
++                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
++            {
+                 Vec::new()
+             } else {
+                 vec![t("look.console.next").to_owned()]
+diff --git a/crates/larp-hle/src/settings/share.rs b/crates/larp-hle/src/settings/share.rs
+index 034ce65..bd5d1c0 100644
+--- a/crates/larp-hle/src/settings/share.rs
++++ b/crates/larp-hle/src/settings/share.rs
+@@ -350,10 +350,17 @@ impl Outcome {
+ }
+ 
+ /// Whether a start option's change waits for the next start: not the display
+-/// mode (set at once, as Alt+Enter does) and not the panels' (read at their
+-/// next painting).
++/// mode (set at once, as Alt+Enter does), not the panels' (read at their next
++/// painting), and not live DualSense controls (`ds_lightbar`, `haptics_gain`,
++/// or `ds_haptics` while the mixer hook is active).
+ fn start_needs_restart(key: &str) -> bool {
+-    key != "display_mode" && !key.starts_with("panel_")
++    start_needs_restart_with_haptics(key, crate::modules::gameinput::dualsense_haptics_live())
++}
++
++fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
++    !matches!(key, "display_mode" | "ds_lightbar" | "haptics_gain")
++        && !key.starts_with("panel_")
++        && !(key == "ds_haptics" && haptics_live)
+ }
+ 
+ /// Whether the Controls values to import wait for the next start: keyboard
+@@ -918,6 +925,10 @@ mod tests {
+         assert!(!start_needs_restart("display_mode"));
+         assert!(!start_needs_restart("panel_shown"));
+         assert!(!start_needs_restart("panel_anything"));
++        assert!(!start_needs_restart("ds_lightbar"));
++        assert!(!start_needs_restart("haptics_gain"));
++        assert!(!start_needs_restart_with_haptics("ds_haptics", true));
++        assert!(start_needs_restart_with_haptics("ds_haptics", false));
+         assert!(start_needs_restart("advisor"));
+     }
+ 
+diff --git a/docs/controls-and-input.md b/docs/controls-and-input.md
+index dc7451b..0a5ae7d 100644
+--- a/docs/controls-and-input.md
++++ b/docs/controls-and-input.md
+@@ -86,9 +86,9 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
+    - **Dynamic Light Bar**: follows the title's live PS5 light bar effects (e.g. flashing red/blue police lights) unless overridden via `LARP_DS_LIGHTBAR`.
+    - **USB Audio Haptics (`PadHaptics`)** (`LARP_DS_HAPTICS=1`, default auto): streams the title's `PadHaptics` submix to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint when connected over USB. Channels 1–2 are zeroed, so the **DualSense built-in speaker stays silent**.
+    - **Not with `SDL3.dll`:** the trigger effects and the light bar are sent by larp's own HID reader, which only runs while pads are read through XInput. If `SDL3.dll` is in `Larp\bin\` (or in the folder `LARP_SDL_PATH` names) and starts, SDL becomes the pad source and reads the gamepads it recognizes, a DualSense included, and larp's HID reader is not started, so the triggers and light bar get nothing from the game. `play.log` tells which path is active: `host pads: from SDL <version> (<path>)` means SDL, while `PlayStation pad connected` and `PlayStation pad active: ...` mean the HID reader. To get them, remove or rename `SDL3.dll`, or point `$env:LARP_SDL_PATH` in `launch.ps1` at an empty folder. See #1083 for reading PlayStation pads over HID even with SDL present.
+-5. **Optional Customization** (in `Larp\bin\launch.ps1`):
+-   - `$env:LARP_DS_LIGHTBAR = 'FF0080'` (override dynamic light bar with a fixed hex RGB color, `'off'`, or `red`/`amber`/`magenta`/`white`)
+-   - `$env:LARP_HAPTICS_GAIN_DB = '8.0'` (adjust USB actuator haptics gain in dB; set `LARP_DS_HAPTICS = '0'` to disable)
++5. **Optional Customization** (live in **`F10 → Controls → Pad`**, or via `Larp\bin\launch.ps1`):
++   - **DualSense light bar** (`LARP_DS_LIGHTBAR`): switch live between `Dynamic (game)`, `Off`, `Blue`, `Red`, `Amber`, `Magenta`, `White` (or set any `#RRGGBB` hex color in env)
++   - **DualSense USB haptics & gain** (`LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`): toggle USB actuator haptics and adjust gain (`0` to `+14 dB`, default `+8 dB`) live in `F10 → Controls`
+    - `$env:LARP_DS_TRIGGER_RUMBLE = 'wall'` (use rigid wall instead of 28–80 Hz vibration for scalar trigger rumble fallback)
+    - `$env:LARP_PROMPTS = 'xbox'` (if you prefer Xbox ABXY icons on a PlayStation pad)
+ 
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 70f54a0..8bc4514 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -32,9 +32,9 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_PROMPTS` | `auto`, `playstation`, `keys`, `xbox` | `auto` | In-game button icon style, chosen once at start. `auto` = key caps with `LARP_CONTROLS=mnk` or when no controller is connected, PlayStation symbols if a DualSense/DS4 is connected, otherwise Xbox; `keys` = PC keyboard key caps. |
+ | `LARP_DS_TRIGGERS` | `0`/`off`, `1`/`on`, `2`, `3` | auto (active while a PS pad is connected, including late-connected pads) | `1` forces the title's native PS5 adaptive triggers (`ps5_trigger`), dynamic light bar, R2 vehicle throttle notch, and PS5 rumble curve (build 1.0.2.1); `0` disables all hooks; `2` fixed strong test; `3` PS5 preset demo. Triggers are automatically released (`0x05`) and motors stopped on exit. |
+ | `LARP_DS_TRIGGER_RUMBLE` | `wall` | dynamic vibration (`0x26`) | Scalar trigger rumble fallback style: default uses dynamic 28–80 Hz vibration (`0x26`); set `wall` for rigid feedback (`0x21`). |
+-| `LARP_DS_LIGHTBAR` | `#RRGGBB`, `off`, `red`, `amber`, `magenta`, `white` | dynamic (title-controlled) | Overrides the DualSense LED lightbar with a fixed color (or `off` to disable the LED); leave unset to follow the title's live PS5 light bar (police lights, character colors). |
+-| `LARP_DS_HAPTICS` | `0`/`off`, `1`/`on` | auto (starts when a PS pad is connected, including late-connected pads) | Routes the title's `PadHaptics` mixer submix to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint via WASAPI (build 1.0.2.1). Channels 1–2 are zeroed, so the DualSense built-in speaker stays silent. |
+-| `LARP_HAPTICS_GAIN_DB` | float dB | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream. |
++| `LARP_DS_LIGHTBAR` | `#RRGGBB`, `off`, `blue`, `red`, `amber`, `magenta`, `white` | dynamic (title-controlled) | Overrides the DualSense LED lightbar with a fixed color (or `off` to disable the LED); leave unset to follow the title's live PS5 light bar (police lights, character colors). Also adjustable live in `F10 → Controls`. |
++| `LARP_DS_HAPTICS` | `0`/`off`, `1`/`on` | auto (starts when a PS pad is connected, including late-connected pads) | Routes the title's `PadHaptics` mixer submix to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint via WASAPI (build 1.0.2.1). Channels 1–2 are zeroed, so the DualSense built-in speaker stays silent. Also toggleable in `F10 → Controls`. |
++| `LARP_HAPTICS_GAIN_DB` | float dB | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream. Also adjustable live (`0` to `+14 dB`) in `F10 → Controls`. |
+ | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
+ | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
+ 
+diff --git a/locales/de.json b/locales/de.json
+index 1e77781..666f5f2 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -55,6 +55,12 @@
+         "look.heap.label": "NVIDIA-Shader-Heap",
+         "look.heap.refused": "Nicht geändert: keine Administratorrechte erteilt.",
+         "look.heap.unknown": "Nicht gelesen: kein NVIDIA-Treiber antwortete.",
++        "look.lightbar.amber": "Bernstein",
++        "look.lightbar.blue": "Blau",
++        "look.lightbar.dynamic": "Dynamisch (Spiel)",
++        "look.lightbar.magenta": "Magenta",
++        "look.lightbar.red": "Rot",
++        "look.lightbar.white": "Weiß",
+         "look.menu_style.about": "Das Aussehen dieses Menüs: das neue oder das klassische Textfeld.",
+         "look.menu_style.classic": "klassisch",
+         "look.menu_style.label": "Menüstil",
+@@ -118,6 +124,10 @@
+         "look.start.controls.label": "Eingabemodus",
+         "look.start.display_mode.about": "Fenster oder randloses Vollbild, sofort und bei jedem Start. Alt+Eingabe wechselt auch im Spiel.",
+         "look.start.display_mode.label": "Fenstermodus",
++        "look.start.ds_haptics.about": "Leitet den PadHaptics-Submix des Spiels an die USB-Aktuatoren des DualSense (Kanäle 3–4; Lautsprecher bleibt stumm). Sofort umschaltbar.",
++        "look.start.ds_haptics.label": "DualSense USB-Haptik",
++        "look.start.ds_lightbar.about": "Steuert die DualSense-Lichtleiste sofort: dynamische Spieleffekte, feste Farbe oder LED aus.",
++        "look.start.ds_lightbar.label": "DualSense-Lichtleiste",
+         "look.start.ds_triggers.about": "Sendet die Trigger-Effekte und -Vibration des Spiels an einen DualSense.",
+         "look.start.ds_triggers.label": "Adaptive Trigger des DualSense",
+         "look.start.fg_backend.about": "Wer die von DLSS erzeugten Bilder ausgibt und taktet: larps eigener Taktgeber oder NVIDIA Streamline (gleichmäßigere Bildzeiten). Streamline braucht seine DLLs (sl.interposer.dll und seine Plugins) in einem Ordner streamline neben larp.exe oder dort, wohin LARP_STREAMLINE_DIR zeigt. Gilt ab dem nächsten Start.",
+@@ -126,6 +136,8 @@
+         "look.start.fixed_by": "Durch {0} festgelegt: die Wahl im Menü wird nicht verwendet.",
+         "look.start.graphics_preset.about": "Wendet ein umkehrbares Grafikprofil an: Upscaling-Modus Ultra Performance und Texturdetails zwei Stufen niedriger. Auflösung, Frame Generation, Speicherbudgets und andere Einstellungen bleiben unverändert. A wendet an oder stellt die vorherigen Werte wieder her.",
+         "look.start.graphics_preset.label": "Leistungsprofil",
++        "look.start.haptics_gain.about": "Sofortige Verstärkung (in dB) für USB-DualSense-PadHaptics. Standard ist +8 dB.",
++        "look.start.haptics_gain.label": "DualSense-Haptik-Pegel",
+         "look.start.invert_y.about": "Maus nach vorn bewegen blickt nach unten.",
+         "look.start.invert_y.label": "Maus-Y-Achse umkehren",
+         "look.start.mfg_unlocker.about": "Lädt den Multi-Frame-Generation-Unlocker (winmm.dll im Ordner mfg), für Karten ohne DLSS-Multi-Frame-Generierung. Benötigt die Dateien von NVIDIA Streamline (sl.interposer.dll und ihre Plugins) im Ordner streamline.",
+diff --git a/locales/en.json b/locales/en.json
+index 0078a94..4ce00f4 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -52,6 +52,12 @@
+         "look.heap.label": "NVIDIA shader heap",
+         "look.heap.refused": "Not changed: Administrator rights were not given.",
+         "look.heap.unknown": "Not read: no NVIDIA driver answered.",
++        "look.lightbar.amber": "Amber",
++        "look.lightbar.blue": "Blue",
++        "look.lightbar.dynamic": "Dynamic (game)",
++        "look.lightbar.magenta": "Magenta",
++        "look.lightbar.red": "Red",
++        "look.lightbar.white": "White",
+         "look.menu_style.about": "The look of this menu: the new one, or the classic text panel.",
+         "look.menu_style.classic": "classic",
+         "look.menu_style.label": "Menu style",
+@@ -115,6 +121,10 @@
+         "look.start.controls.label": "Input mode",
+         "look.start.display_mode.about": "Window or borderless full screen, at once and at every start. Alt+Enter also switches it while playing.",
+         "look.start.display_mode.label": "Window mode",
++        "look.start.ds_haptics.about": "Routes the game’s PadHaptics audio submix to the DualSense USB actuators (channels 3–4; built-in speaker stays silent). Toggles live when hooked.",
++        "look.start.ds_haptics.label": "DualSense USB haptics",
++        "look.start.ds_lightbar.about": "Controls the DualSense LED light bar live: follow the game’s dynamic light effects, pick a fixed colour, or turn the LED off.",
++        "look.start.ds_lightbar.label": "DualSense light bar",
+         "look.start.ds_triggers.about": "Sends the game’s trigger effects and trigger rumble to a DualSense.",
+         "look.start.ds_triggers.label": "DualSense adaptive triggers",
+         "look.start.fg_backend.about": "Who presents and paces DLSS's generated frames: larp's own pacer, or NVIDIA Streamline (steadier frame times). Streamline needs its DLLs (sl.interposer.dll and its plugins) in a streamline folder beside larp.exe or where LARP_STREAMLINE_DIR says. Takes effect at the next start.",
+@@ -123,6 +133,8 @@
+         "look.start.fixed_by": "Fixed by {0}: the menu’s choice is not used.",
+         "look.start.graphics_preset.about": "Applies a reversible graphics preset: ultra-performance upscaling and textures two levels down. It leaves resolution, frame generation, memory budgets and other settings unchanged. Press A to apply or restore the previous values.",
+         "look.start.graphics_preset.label": "Performance preset",
++        "look.start.haptics_gain.about": "Live actuator gain (in dB) for USB DualSense PadHaptics. Default is +8 dB.",
++        "look.start.haptics_gain.label": "DualSense haptics gain",
+         "look.start.invert_y.about": "Moving the mouse forward looks down.",
+         "look.start.invert_y.label": "Invert mouse Y axis",
+         "look.start.mfg_unlocker.about": "Enables the built-in multi-frame generation unlocker (2x to 6x on RTX 40/50) and loads an external mfg\\ DLL if present (RTX 30/20, needs NVIDIA Streamline's files in the streamline folder).",
+diff --git a/locales/es.json b/locales/es.json
+index 3790305..fe60254 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -53,6 +53,12 @@
+         "look.heap.label": "Memoria de shaders de NVIDIA",
+         "look.heap.refused": "No se cambió: no se dieron permisos de administrador.",
+         "look.heap.unknown": "No leída: ningún controlador de NVIDIA respondió.",
++        "look.lightbar.amber": "Ámbar",
++        "look.lightbar.blue": "Azul",
++        "look.lightbar.dynamic": "Dinámico (juego)",
++        "look.lightbar.magenta": "Magenta",
++        "look.lightbar.red": "Rojo",
++        "look.lightbar.white": "Blanco",
+         "look.menu_style.about": "El aspecto de este menú: el nuevo o el panel de texto clásico.",
+         "look.menu_style.classic": "clásico",
+         "look.menu_style.label": "Estilo del menú",
+@@ -116,6 +122,10 @@
+         "look.start.controls.label": "Modo de entrada",
+         "look.start.display_mode.about": "Ventana o pantalla completa sin bordes, al momento y en cada inicio. Alt+Intro también lo cambia mientras juegas.",
+         "look.start.display_mode.label": "Modo de ventana",
++        "look.start.ds_haptics.about": "Envía la submezcla PadHaptics del juego a los actuadores USB del DualSense (canales 3–4; el altavoz permanece en silencio). Se aplica al instante.",
++        "look.start.ds_haptics.label": "Háptica USB DualSense",
++        "look.start.ds_lightbar.about": "Controla la barra de luz LED del DualSense al instante: sigue los efectos dinámicos del juego, elige un color fijo o apaga el LED.",
++        "look.start.ds_lightbar.label": "Barra de luz DualSense",
+         "look.start.ds_triggers.about": "Envía al DualSense los efectos y la vibración de gatillos del juego.",
+         "look.start.ds_triggers.label": "Gatillos adaptativos del DualSense",
+         "look.start.fg_backend.about": "Quién presenta y reparte los fotogramas generados por DLSS: el reparto propio de larp o NVIDIA Streamline (tiempos de fotograma más estables). Streamline necesita sus DLL (sl.interposer.dll y sus complementos) en una carpeta streamline junto a larp.exe o donde diga LARP_STREAMLINE_DIR. Se aplica en el próximo inicio.",
+@@ -124,6 +134,8 @@
+         "look.start.fixed_by": "Fijado por {0}: no se usa la elección del menú.",
+         "look.start.graphics_preset.about": "Aplica un perfil gráfico reversible: escalado Ultra Performance y texturas dos niveles más bajas. No cambia la resolución, la generación de fotogramas, los presupuestos de memoria ni otros ajustes. Pulsa A para aplicar o restaurar los valores anteriores.",
+         "look.start.graphics_preset.label": "Perfil de rendimiento",
++        "look.start.haptics_gain.about": "Ganancia en vivo (en dB) para la háptica USB PadHaptics del DualSense. Por defecto +8 dB.",
++        "look.start.haptics_gain.label": "Ganancia háptica DualSense",
+         "look.start.invert_y.about": "Mover el ratón hacia delante mira hacia abajo.",
+         "look.start.invert_y.label": "Invertir el eje Y del ratón",
+         "look.start.mfg_unlocker.about": "Carga el desbloqueador de generación multifotograma (winmm.dll en la carpeta mfg), para tarjetas sin generación multifotograma de DLSS. Necesita los archivos de NVIDIA Streamline (sl.interposer.dll y sus plugins) en la carpeta streamline.",
+diff --git a/locales/fr.json b/locales/fr.json
+index 4aca447..1df5de2 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -55,6 +55,12 @@
+         "look.heap.label": "Tas de shaders NVIDIA",
+         "look.heap.refused": "Non modifié : droits d’administrateur refusés.",
+         "look.heap.unknown": "Non lu : aucun pilote NVIDIA n’a répondu.",
++        "look.lightbar.amber": "Ambre",
++        "look.lightbar.blue": "Bleu",
++        "look.lightbar.dynamic": "Dynamique (jeu)",
++        "look.lightbar.magenta": "Magenta",
++        "look.lightbar.red": "Rouge",
++        "look.lightbar.white": "Blanc",
+         "look.menu_style.about": "L’aspect de ce menu : le nouveau ou le panneau texte classique.",
+         "look.menu_style.classic": "classique",
+         "look.menu_style.label": "Style du menu",
+@@ -118,6 +124,10 @@
+         "look.start.controls.label": "Mode d’entrée",
+         "look.start.display_mode.about": "Fenêtre ou plein écran sans bordure, tout de suite et à chaque démarrage. Alt+Entrée bascule aussi en jeu.",
+         "look.start.display_mode.label": "Mode d'affichage",
++        "look.start.ds_haptics.about": "Envoie le sous-mixage PadHaptics du jeu aux actionneurs USB de la DualSense (canaux 3–4 ; le haut-parleur reste muet). Bascule en direct.",
++        "look.start.ds_haptics.label": "Haptique USB DualSense",
++        "look.start.ds_lightbar.about": "Contrôle la barre lumineuse LED de la DualSense en direct : effets dynamiques du jeu, couleur fixe ou LED éteinte.",
++        "look.start.ds_lightbar.label": "Barre lumineuse DualSense",
+         "look.start.ds_triggers.about": "Envoie les effets et vibrations de gâchettes du jeu à une DualSense.",
+         "look.start.ds_triggers.label": "Gâchettes adaptatives DualSense",
+         "look.start.fg_backend.about": "Qui présente et cadence les images générées par DLSS : le cadenceur propre à larp ou NVIDIA Streamline (temps d’image plus réguliers). Streamline a besoin de ses DLL (sl.interposer.dll et ses modules) dans un dossier streamline à côté de larp.exe ou à l’endroit indiqué par LARP_STREAMLINE_DIR. Pris en compte au prochain démarrage.",
+@@ -126,6 +136,8 @@
+         "look.start.fixed_by": "Fixé par {0} : le choix du menu n’est pas utilisé.",
+         "look.start.graphics_preset.about": "Applique un préréglage graphique réversible : mise à l’échelle Ultra Performance et textures deux niveaux plus bas. La résolution, la génération d’images, les budgets mémoire et les autres réglages restent inchangés. Appuyez sur A pour appliquer ou restaurer les valeurs précédentes.",
+         "look.start.graphics_preset.label": "Préréglage de performances",
++        "look.start.haptics_gain.about": "Gain en direct (en dB) pour l’haptique USB PadHaptics de la DualSense. Par défaut +8 dB.",
++        "look.start.haptics_gain.label": "Gain haptique DualSense",
+         "look.start.invert_y.about": "Pousser la souris vers l’avant regarde vers le bas.",
+         "look.start.invert_y.label": "Inverser l’axe Y de la souris",
+         "look.start.mfg_unlocker.about": "Charge le déblocage de génération multi-images (winmm.dll dans le dossier mfg), pour les cartes sans génération multi-images DLSS. Nécessite les fichiers NVIDIA Streamline (sl.interposer.dll et ses plugins) dans le dossier streamline.",
+diff --git a/locales/pl.json b/locales/pl.json
+index 31eb60e..eace75b 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -51,6 +51,12 @@
+         "look.heap.label": "Sterta shaderów NVIDIA",
+         "look.heap.refused": "Nie zmieniono: nie przyznano uprawnień administratora.",
+         "look.heap.unknown": "Nie odczytano: żaden sterownik NVIDIA nie odpowiedział.",
++        "look.lightbar.amber": "Bursztynowy",
++        "look.lightbar.blue": "Niebieski",
++        "look.lightbar.dynamic": "Dynamiczny (gra)",
++        "look.lightbar.magenta": "Magenta",
++        "look.lightbar.red": "Czerwony",
++        "look.lightbar.white": "Biały",
+         "look.menu_style.about": "Wygląd tego menu: nowy albo klasyczny panel tekstowy.",
+         "look.menu_style.classic": "klasyczny",
+         "look.menu_style.label": "Styl menu",
+@@ -114,6 +120,10 @@
+         "look.start.controls.label": "Tryb sterowania",
+         "look.start.display_mode.about": "Okno lub pełny ekran bez ramek, od razu i przy każdym uruchomieniu. Alt+Enter również przełącza go w trakcie gry.",
+         "look.start.display_mode.label": "Tryb wyświetlania",
++        "look.start.ds_haptics.about": "Kieruje submiks PadHaptics gry na siłowniki USB DualSense (kanały 3–4; głośnik pozostaje cichy). Przełączane na żywo.",
++        "look.start.ds_haptics.label": "Haptyka USB DualSense",
++        "look.start.ds_lightbar.about": "Steruje paskiem LED DualSense na żywo: dynamiczne efekty gry, stały kolor lub wyłączona dioda LED.",
++        "look.start.ds_lightbar.label": "Pasek świetlny DualSense",
+         "look.start.ds_triggers.about": "Przesyła efekty spustów i wibracje spustów z gry do kontrolera DualSense.",
+         "look.start.ds_triggers.label": "Adaptacyjne spusty DualSense",
+         "look.start.fg_backend.about": "Co wyświetla klatki generowane przez DLSS i rozkłada je w czasie: własny mechanizm larp albo NVIDIA Streamline (równiejsze czasy klatek). Streamline potrzebuje swoich bibliotek DLL (sl.interposer.dll i jego wtyczek) w folderze streamline obok larp.exe lub w miejscu wskazanym przez LARP_STREAMLINE_DIR. Działa od następnego uruchomienia.",
+@@ -122,6 +132,8 @@
+         "look.start.fixed_by": "Ustawione przez {0}: wybór z menu nie jest używany.",
+         "look.start.graphics_preset.about": "Włącza odwracalny profil grafiki: skalowanie w trybie ultra wydajności i tekstury o dwa poziomy niżej. Nie zmienia rozdzielczości, generowania klatek, budżetów pamięci ani innych ustawień. Naciśnij A, aby zastosować profil lub przywrócić poprzednie wartości.",
+         "look.start.graphics_preset.label": "Profil wydajności",
++        "look.start.haptics_gain.about": "Wzmocnienie na żywo (w dB) dla haptyki USB PadHaptics w DualSense. Domyślnie +8 dB.",
++        "look.start.haptics_gain.label": "Wzmocnienie haptyki DualSense",
+         "look.start.invert_y.about": "Ruch myszy do przodu kieruje widok w dół.",
+         "look.start.invert_y.label": "Odwróć oś Y myszy",
+         "look.start.mfg_unlocker.about": "Włącza wbudowane odblokowanie generowania wielu klatek (2x do 6x na RTX 40/50) i wczytuje zewnętrzną bibliotekę DLL z folderu mfg\\, jeśli istnieje (RTX 30/20, wymaga plików NVIDIA Streamline w folderze streamline).",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index 45c54e1..e22d1fe 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -51,6 +51,12 @@
+         "look.heap.label": "Shader heap da NVIDIA",
+         "look.heap.refused": "Não alterado: os direitos de Administrador não foram concedidos.",
+         "look.heap.unknown": "Não lido: nenhum driver NVIDIA respondeu.",
++        "look.lightbar.amber": "Âmbar",
++        "look.lightbar.blue": "Azul",
++        "look.lightbar.dynamic": "Dinâmico (jogo)",
++        "look.lightbar.magenta": "Magenta",
++        "look.lightbar.red": "Vermelho",
++        "look.lightbar.white": "Branco",
+         "look.menu_style.about": "A aparência deste menu: o novo ou o painel de texto clássico.",
+         "look.menu_style.classic": "clássico",
+         "look.menu_style.label": "Estilo do menu",
+@@ -114,6 +120,10 @@
+         "look.start.controls.label": "Modo de entrada",
+         "look.start.display_mode.about": "Janela ou tela cheia sem bordas, na hora e a cada inicialização. Alt+Enter também alterna durante o jogo.",
+         "look.start.display_mode.label": "Modo de janela",
++        "look.start.ds_haptics.about": "Envia a submixagem PadHaptics do jogo aos atuadores USB do DualSense (canais 3–4; o alto-falante fica mudo). Alterna ao vivo.",
++        "look.start.ds_haptics.label": "Háptica USB DualSense",
++        "look.start.ds_lightbar.about": "Controla a barra de luz LED do DualSense ao vivo: segue os efeitos dinâmicos do jogo, escolhe uma cor fixa ou desliga o LED.",
++        "look.start.ds_lightbar.label": "Barra de luz DualSense",
+         "look.start.ds_triggers.about": "Envia os efeitos e a vibração dos gatilhos do jogo para um DualSense.",
+         "look.start.ds_triggers.label": "Gatilhos adaptáveis do DualSense",
+         "look.start.fg_backend.about": "Quem apresenta e dá o ritmo aos quadros gerados pelo DLSS: o ritmo próprio do larp ou o NVIDIA Streamline (tempos de quadro mais estáveis). O Streamline precisa de suas DLLs (sl.interposer.dll e seus plugins) em uma pasta streamline ao lado do larp.exe ou onde LARP_STREAMLINE_DIR indicar. Aplicado na próxima inicialização.",
+@@ -122,6 +132,8 @@
+         "look.start.fixed_by": "Definido por {0}: a escolha do menu não é usada.",
+         "look.start.graphics_preset.about": "Aplica um perfil gráfico reversível: upscaling Ultra Performance e texturas dois níveis abaixo. Resolução, geração de quadros, limites de memória e outras configurações permanecem inalterados. Pressione A para aplicar ou restaurar os valores anteriores.",
+         "look.start.graphics_preset.label": "Perfil de desempenho",
++        "look.start.haptics_gain.about": "Ganho ao vivo (em dB) para a háptica USB PadHaptics do DualSense. Padrão +8 dB.",
++        "look.start.haptics_gain.label": "Ganho háptico DualSense",
+         "look.start.invert_y.about": "Mover o mouse para frente olha para baixo.",
+         "look.start.invert_y.label": "Inverter eixo Y do mouse",
+         "look.start.mfg_unlocker.about": "Carrega o desbloqueador de geração de múltiplos quadros (winmm.dll na pasta mfg), para placas sem a geração de múltiplos quadros do DLSS. Requer os arquivos do NVIDIA Streamline (sl.interposer.dll e seus plugins) na pasta streamline.",
+diff --git a/locales/ru.json b/locales/ru.json
+index 7248283..2211f06 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -49,6 +49,12 @@
+     "look.heap.label": "Shader heap NVIDIA",
+     "look.heap.refused": "Не изменено: права администратора не выданы.",
+     "look.heap.unknown": "Не прочитано: драйвер NVIDIA не ответил.",
++    "look.lightbar.amber": "Янтарный",
++    "look.lightbar.blue": "Синий",
++    "look.lightbar.dynamic": "Динамический (игра)",
++    "look.lightbar.magenta": "Пурпурный",
++    "look.lightbar.red": "Красный",
++    "look.lightbar.white": "Белый",
+     "look.menu_style.about": "Внешний вид этого меню: новое меню со вкладками или классическая текстовая панель.",
+     "look.menu_style.classic": "классика",
+     "look.menu_style.label": "Стиль меню",
+@@ -112,6 +118,10 @@
+     "look.start.controls.label": "Режим ввода",
+     "look.start.display_mode.about": "Окно или полноэкранный режим без рамки, сразу и при каждом запуске. Alt+Enter также переключает его в игре.",
+     "look.start.display_mode.label": "Режим окна",
++    "look.start.ds_haptics.about": "Направляет субмикс PadHaptics игры на USB-вибромоторы DualSense (каналы 3–4; встроенный динамик остаётся без звука). Переключается на лету при активных хуках.",
++    "look.start.ds_haptics.label": "USB-тактильная отдача DualSense",
++    "look.start.ds_lightbar.about": "Управляет световой панелью DualSense на лету: повторять динамическую подсветку игры, выбрать фиксированный цвет или выключить светодиод.",
++    "look.start.ds_lightbar.label": "Световая панель DualSense",
+     "look.start.ds_triggers.about": "Передаёт эффекты и вибрацию курков игры на геймпад DualSense.",
+     "look.start.ds_triggers.label": "Адаптивные курки DualSense",
+     "look.start.fg_backend.about": "Кто выводит и синхронизирует кадры DLSS FG: собственный пейсер larp или NVIDIA Streamline (ровнее фреймтаймы). Для Streamline нужны его DLL (sl.interposer.dll и плагины) в папке streamline рядом с larp.exe или по пути LARP_STREAMLINE_DIR. Применяется при следующем запуске.",
+@@ -120,6 +130,8 @@
+     "look.start.fixed_by": "Задано через {0}: выбор в меню не используется.",
+     "look.start.graphics_preset.about": "Применяет обратимый пресет производительности: апскейл ультра-производ. и текстуры на 2 уровня ниже. Разрешение, генерация кадров и память не меняются. Нажмите A для применения или отката.",
+     "look.start.graphics_preset.label": "Пресет производительности",
++    "look.start.haptics_gain.about": "Усиление вибромоторов (в дБ) для USB PadHaptics DualSense на лету. По умолчанию: +8 дБ.",
++    "look.start.haptics_gain.label": "Усиление тактильной отдачи DualSense",
+     "look.start.invert_y.about": "Движение мыши вперёд опускает камеру вниз.",
+     "look.start.invert_y.label": "Инверсия оси Y мыши",
+     "look.start.mfg_unlocker.about": "Включает встроенный разблокировщик мультигенерации кадров (от 2x до 6x на RTX 40/50) и загружает внешнюю DLL из папки mfg\\, если она есть (RTX 30/20, нужны файлы NVIDIA Streamline в папке streamline).",
+diff --git a/locales/tr.json b/locales/tr.json
+index 5eac4dc..4093f0c 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -52,6 +52,12 @@
+         "look.heap.label": "NVIDIA gölgelendirici yığını",
+         "look.heap.refused": "Değiştirilmedi: yönetici izni verilmedi.",
+         "look.heap.unknown": "Okunamadı: hiçbir NVIDIA sürücüsü yanıt vermedi.",
++        "look.lightbar.amber": "Kehribar",
++        "look.lightbar.blue": "Mavi",
++        "look.lightbar.dynamic": "Dinamik (oyun)",
++        "look.lightbar.magenta": "Eflatun",
++        "look.lightbar.red": "Kırmızı",
++        "look.lightbar.white": "Beyaz",
+         "look.menu_style.about": "Bu menünün görünümü: yeni ya da klasik metin paneli.",
+         "look.menu_style.classic": "klasik",
+         "look.menu_style.label": "Menü stili",
+@@ -115,6 +121,10 @@
+         "look.start.controls.label": "Giriş modu",
+         "look.start.display_mode.about": "Pencere veya kenarlıksız tam ekran, hemen ve her başlangıçta. Alt+Enter oyun sırasında da değiştirir.",
+         "look.start.display_mode.label": "Pencere modu",
++        "look.start.ds_haptics.about": "Oyunun PadHaptics ses alt karışımını DualSense USB aktüatörlerine (3–4. kanallar; dahili hoparlör sessiz kalır) yönlendirir. Canlı açılıp kapatılabilir.",
++        "look.start.ds_haptics.label": "DualSense USB haptics",
++        "look.start.ds_lightbar.about": "DualSense LED ışık barını canlı ayarlar: oyunun dinamik ışık efektlerini takip eder, sabit renk seçer veya LED’i kapatır.",
++        "look.start.ds_lightbar.label": "DualSense ışık barı",
+         "look.start.ds_triggers.about": "Oyunun tetik efektlerini ve titreşimini DualSense’e gönderir.",
+         "look.start.ds_triggers.label": "DualSense uyarlanabilir tetikleri",
+         "look.start.fg_backend.about": "DLSS’in ürettiği kareleri kimin sunduğu ve ritmini kimin verdiği: larp’ın kendi ritim ayarlayıcısı veya NVIDIA Streamline (daha dengeli kare süreleri). Streamline’ın DLL’lerine (sl.interposer.dll ve eklentileri) larp.exe’nin yanındaki bir streamline klasöründe veya LARP_STREAMLINE_DIR’in gösterdiği yerde ihtiyacı vardır. Bir sonraki başlatmada uygulanır.",
+@@ -123,6 +133,8 @@
+         "look.start.fixed_by": "{0} ile sabitlendi: menü seçimi kullanılmaz.",
+         "look.start.graphics_preset.about": "Geri alınabilir bir grafik profili uygular: Ultra Performance yükseltme ve iki kademe düşük doku ayrıntısı. Çözünürlük, kare oluşturma, bellek bütçeleri ve diğer ayarlar değişmez. Uygulamak veya önceki değerleri geri yüklemek için A tuşuna basın.",
+         "look.start.graphics_preset.label": "Performans profili",
++        "look.start.haptics_gain.about": "USB DualSense PadHaptics aktüatörleri için canlı ses kazancı (dB). Varsayılan +8 dB’dir.",
++        "look.start.haptics_gain.label": "DualSense haptics kazancı",
+         "look.start.invert_y.about": "Fareyi ileri itmek aşağı bakar.",
+         "look.start.invert_y.label": "Fare Y eksenini ters çevir",
+         "look.start.mfg_unlocker.about": "Çoklu kare üretimi kilit açıcıyı yükler (mfg klasöründeki winmm.dll); DLSS çoklu kare üretimi olmayan kartlar için. streamline klasöründe NVIDIA Streamline dosyaları (sl.interposer.dll ve eklentileri) gerekir.",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index 539aa19..bafc0c3 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -55,6 +55,12 @@
+         "look.heap.label": "NVIDIA 着色器堆",
+         "look.heap.refused": "未更改：未授予管理员权限。",
+         "look.heap.unknown": "未读取：没有 NVIDIA 驱动程序响应。",
++        "look.lightbar.amber": "琥珀色",
++        "look.lightbar.blue": "蓝色",
++        "look.lightbar.dynamic": "动态（游戏）",
++        "look.lightbar.magenta": "品红色",
++        "look.lightbar.red": "红色",
++        "look.lightbar.white": "白色",
+         "look.menu_style.about": "此菜单的外观：新样式或经典文本面板。",
+         "look.menu_style.classic": "经典",
+         "look.menu_style.label": "菜单样式",
+@@ -118,6 +124,10 @@
+         "look.start.controls.label": "输入模式",
+         "look.start.display_mode.about": "窗口或无边框全屏，立即生效且每次启动时生效。游戏中也可用 Alt+Enter 切换。",
+         "look.start.display_mode.label": "窗口模式",
++        "look.start.ds_haptics.about": "将游戏的 PadHaptics 子混音输出至 DualSense USB 致动器（3–4 声道；内置扬声器保持静音）。已挂钩时实时生效。",
++        "look.start.ds_haptics.label": "DualSense USB 触觉反馈",
++        "look.start.ds_lightbar.about": "实时控制 DualSense LED 灯条：跟随游戏动态灯效、选择固定颜色或关闭 LED。",
++        "look.start.ds_lightbar.label": "DualSense 灯条",
+         "look.start.ds_triggers.about": "将游戏的扳机效果和扳机震动发送到 DualSense。",
+         "look.start.ds_triggers.label": "DualSense 自适应扳机",
+         "look.start.fg_backend.about": "由谁呈现并控制 DLSS 生成帧的节奏：larp 自带的节奏控制，或 NVIDIA Streamline（帧时间更稳定）。Streamline 需要其 DLL（sl.interposer.dll 及其插件）位于 larp.exe 旁的 streamline 文件夹，或 LARP_STREAMLINE_DIR 指向的位置。下次启动时生效。",
+@@ -126,6 +136,8 @@
+         "look.start.fixed_by": "已由 {0} 固定：不使用菜单中的选择。",
+         "look.start.graphics_preset.about": "应用可撤销的图形性能预设：超高性能缩放，并将纹理细节降低两级。不会更改分辨率、帧生成、显存预算或其他设置。按 A 应用预设或恢复之前的数值。",
+         "look.start.graphics_preset.label": "性能预设",
++        "look.start.haptics_gain.about": "DualSense USB PadHaptics 致动器的实时增益（dB）。默认 +8 dB。",
++        "look.start.haptics_gain.label": "DualSense 触觉增益",
+         "look.start.invert_y.about": "向前移动鼠标会向下看。",
+         "look.start.invert_y.label": "反转鼠标 Y 轴",
+         "look.start.mfg_unlocker.about": "加载多帧生成解锁器（mfg 文件夹中的 winmm.dll），用于不支持 DLSS 多帧生成的显卡。需要在 streamline 文件夹中放入 NVIDIA Streamline 的文件（sl.interposer.dll 及其插件）。",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index 90c56f6..323e150 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -54,6 +54,12 @@
+         "look.heap.label": "NVIDIA 著色器堆積",
+         "look.heap.refused": "未變更：未授予系統管理員權限。",
+         "look.heap.unknown": "未讀取：沒有 NVIDIA 驅動程式回應。",
++        "look.lightbar.amber": "琥珀色",
++        "look.lightbar.blue": "藍色",
++        "look.lightbar.dynamic": "動態（遊戲）",
++        "look.lightbar.magenta": "洋紅色",
++        "look.lightbar.red": "紅色",
++        "look.lightbar.white": "白色",
+         "look.menu_style.about": "此選單的外觀：新樣式或經典文字面板。",
+         "look.menu_style.classic": "經典",
+         "look.menu_style.label": "選單樣式",
+@@ -117,6 +123,10 @@
+         "look.start.controls.label": "輸入模式",
+         "look.start.display_mode.about": "視窗或無邊框全螢幕，立即生效且每次啟動時生效。遊戲中也可用 Alt+Enter 切換。",
+         "look.start.display_mode.label": "視窗模式",
++        "look.start.ds_haptics.about": "將遊戲的 PadHaptics 子混音輸出至 DualSense USB 致動器（3–4 聲道；內建揚聲器保持靜音）。已掛鉤時即時生效。",
++        "look.start.ds_haptics.label": "DualSense USB 觸覺回饋",
++        "look.start.ds_lightbar.about": "即時控制 DualSense LED 燈條：跟隨遊戲動態燈效、選擇固定顏色或關閉 LED。",
++        "look.start.ds_lightbar.label": "DualSense 燈條",
+         "look.start.ds_triggers.about": "將遊戲的扳機效果與扳機震動傳送到 DualSense。",
+         "look.start.ds_triggers.label": "DualSense 自適應扳機",
+         "look.start.fg_backend.about": "由誰呈現並控制 DLSS 生成影格的節奏：larp 自帶的節奏控制，或 NVIDIA Streamline（影格時間更穩定）。Streamline 需要其 DLL（sl.interposer.dll 及其外掛）位於 larp.exe 旁的 streamline 資料夾，或 LARP_STREAMLINE_DIR 指向的位置。下次啟動時生效。",
+@@ -125,6 +135,8 @@
+         "look.start.fixed_by": "已由 {0} 固定：不使用選單中的選擇。",
+         "look.start.graphics_preset.about": "套用可復原的圖形效能預設：超高效能縮放，並將材質細節降低兩級。不會變更解析度、影格生成、記憶體預算或其他設定。按 A 套用預設或還原先前的數值。",
+         "look.start.graphics_preset.label": "效能預設",
++        "look.start.haptics_gain.about": "DualSense USB PadHaptics 致動器的即時增益（dB）。預設 +8 dB。",
++        "look.start.haptics_gain.label": "DualSense 觸覺增益",
+         "look.start.invert_y.about": "向前移動滑鼠會向下看。",
+         "look.start.invert_y.label": "反轉滑鼠 Y 軸",
+         "look.start.mfg_unlocker.about": "載入多影格生成解鎖器（mfg 資料夾中的 winmm.dll），用於不支援 DLSS 多影格生成的顯示卡。需要在 streamline 資料夾中放入 NVIDIA Streamline 的檔案（sl.interposer.dll 及其外掛）。",

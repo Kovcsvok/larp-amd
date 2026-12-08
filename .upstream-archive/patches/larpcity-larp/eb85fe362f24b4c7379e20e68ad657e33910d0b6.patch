@@ -1,0 +1,99 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 195bd6b..743e900 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1800,16 +1800,45 @@ fn say_drained() {
+ /// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
+ const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+ 
++/// Parses `LARP_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
++fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
++    let mut hashes = Vec::new();
++    let mut invalid = Vec::new();
++    for raw in value.unwrap_or_default().split(',') {
++        let token = raw.trim();
++        if token.is_empty() {
++            continue;
++        }
++        let hash = token
++            .strip_prefix("0x")
++            .or_else(|| token.strip_prefix("0X"))
++            .unwrap_or(token)
++            .to_ascii_lowercase();
++        if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
++            if !hashes.contains(&hash) {
++                hashes.push(hash);
++            }
++        } else {
++            invalid.push(token.to_owned());
++        }
++    }
++    (hashes, invalid)
++}
++
+ /// Shader hashes whose pipelines are skipped via `LARP_LEAVE_OUT=<hash>[,...]`.
+ fn leave_out() -> &'static [String] {
+     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+     HASHES.get_or_init(|| {
+-        std::env::var("LARP_LEAVE_OUT")
+-            .unwrap_or_default()
+-            .split(',')
+-            .map(|h| h.trim().to_ascii_lowercase())
+-            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+-            .collect()
++        let value = std::env::var("LARP_LEAVE_OUT").ok();
++        let (hashes, invalid) = parse_leave_out(value.as_deref());
++        if !invalid.is_empty() {
++            tracing::warn!(
++                invalid = ?invalid,
++                valid = hashes.len(),
++                "LARP_LEAVE_OUT ignored invalid shader hash entries"
++            );
++        }
++        hashes
+     })
+ }
+ 
+@@ -2138,3 +2167,29 @@ mod tests {
+         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
+     }
+ }
++
++#[cfg(test)]
++mod leave_out_tests {
++    use super::parse_leave_out;
++
++    #[test]
++    fn parses_prefixed_and_unprefixed_hashes_case_insensitively() {
++        let (hashes, invalid) = parse_leave_out(Some(
++            " 0xC10E7D95D8266D2A, 0X43FC2AF1F70920F1, c10e7d95d8266d2a, ",
++        ));
++        assert_eq!(hashes, [
++            "c10e7d95d8266d2a",
++            "43fc2af1f70920f1",
++        ]);
++        assert!(invalid.is_empty());
++    }
++
++    #[test]
++    fn reports_non_hash_tokens_and_ignores_empty_entries() {
++        let (hashes, invalid) = parse_leave_out(Some(" , all,not-a-hash,0x,1234, "));
++        assert!(hashes.is_empty());
++        assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
++        assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
++        assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
++    }
++}
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index bafbb1d..5645874 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -99,7 +99,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_AGILITY` | `0` | unset (Agility SDK 1.620 from `bin\D3D12\`) | `0` runs on Windows' own D3D12 runtime instead of the bundled Agility SDK; buffer views then fall back to by-element. Without a `bin\D3D12\D3D12Core.dll`, or with one of another version, larp also asks Windows for that runtime or version. For bisecting `0x887A0005`. |
+ | `LARP_TRAINER` | `0`, `1` | `0` | Maps Z-ROX shared controller-hold page at `0x5A52_4F58_0000`. |
+ | `LARP_AMD_GLASS_PREPASS` | `0`, `1` | `0` | Keeps breakable-glass shader `cad3ecfdcdcf2a7d` on AMD GPUs when `1` (skipped by default on AMD to prevent `amdxc64` crash). |
+-| `LARP_LEAVE_OUT` | `<hash1>,<hash2>` | unset | Comma-separated 16-hex-char shader hashes whose pipelines should be skipped. |
++| `LARP_LEAVE_OUT` | `<hash1>,<hash2>` (optional `0x` prefix) | unset | Comma-separated 16-hex-char shader hashes whose pipelines should be skipped. Invalid non-empty entries are ignored and logged. |
+ | `LARP_PRELOAD_THREADS` | `low`, `medium`/`med`, `high`, `max`/`full`, `<1..32>` | by processors and memory | Worker thread count for background shader/pipeline compilation. Unset: 75% of the logical processors (2 to 24), and one per logical processor (2 to 24) while the game is held at its menu for the first compilation; both capped by installed memory (4 workers up to 16 GB, 6 up to 24 GB, 12 up to 32 GB, 16 up to 64 GB, 24 above). The named modes scale with the logical processors: `low` ¼ (min 1), `medium` ½ (min 2), `high` ¾ (clamped 2–24), `max` all (clamped 2–32); a number is clamped 1–32. A value here sets one count for both phases and is **not** memory-capped. `LARP_PRELOAD_CPU` is read as a fallback when this is unset. Each worker adds about 0.5 GB to `larp.exe` while compiling. |
+ | `LARP_PIPELINE_HOLD_PRIORITY` | `below`, `normal` | `below` | Priority of the compilation workers while the game is held at its menu. `normal` competes with everything else running on the PC for the whole first compilation, for a gain of about 3% in the one measured pair of runs; after the hold the workers are always below normal. |
+ | `LARP_PRELOAD` | `0`, `1` | `0` | Pipeline preload run: makes the pipelines earlier runs listed, saves the list and blobs, then exits before any input, so the next start's menu hold is short. `LARP_PRELOAD_FLUSH_S` (default `120`) is the longest wait for the blob writer before exiting; the run leaves as soon as every blob is written. |

@@ -1,0 +1,98 @@
+diff --git a/apps/larp/src/copyback.rs b/apps/larp/src/copyback.rs
+index 3fd243d..06e12ac 100644
+--- a/apps/larp/src/copyback.rs
++++ b/apps/larp/src/copyback.rs
+@@ -71,9 +71,12 @@ unsafe fn put<T>(at: usize, value: T) {
+ }
+ 
+ /// The layer could not give a texture or an item what the title reads:
+-/// said, then the process stops.
++/// said in the log and the crash log (`abort` runs no handler that writes
++/// it), then the process stops.
+ fn stop(what: &str, why: &str) -> ! {
+-    tracing::error!("copies back: {what}: {why}; stopping");
++    let text = format!("copies back: {what}: {why}; stopping");
++    tracing::error!("{text}");
++    larp_loader::log_crash(&format!("larp: {text}"));
+     std::process::abort()
+ }
+ 
+diff --git a/crates/larp-hle/src/lib.rs b/crates/larp-hle/src/lib.rs
+index a45db2d..defe132 100644
+--- a/crates/larp-hle/src/lib.rs
++++ b/crates/larp-hle/src/lib.rs
+@@ -114,3 +114,35 @@ impl ImportResolver for HleResolver {
+         }
+     }
+ }
++
++/// A hook's after stub (`mapmouse`, `vehicle`, `mousehook`) ran on a thread
++/// with no call of the hooked function pending: the return address it would
++/// put back is lost, so the title cannot go on. Said in the log and the
++/// crash log before the process ends (`abort` runs no handler that would
++/// write either, and a report of a silent exit has nothing to go on).
++pub(crate) fn hook_return_lost(hook: &str) -> ! {
++    let text = hook_return_lost_text(hook, std::thread::current().name());
++    tracing::error!("{text}");
++    larp_loader::log_crash(&text);
++    std::process::abort();
++}
++
++fn hook_return_lost_text(hook: &str, thread: Option<&str>) -> String {
++    format!(
++        "larp: {hook} returned on thread {} with no call of it pending (its return address is lost); ending",
++        thread.unwrap_or("?")
++    )
++}
++
++#[cfg(test)]
++mod hook_return_lost_tests {
++    #[test]
++    fn the_crash_log_names_the_hook_and_the_thread() {
++        let text = super::hook_return_lost_text("the map camera hook", Some("title 7"));
++        assert!(
++            text.starts_with("larp: the map camera hook returned on thread title 7 "),
++            "{text}"
++        );
++        assert!(super::hook_return_lost_text("x", None).contains("thread ?"));
++    }
++}
+diff --git a/crates/larp-hle/src/mapmouse.rs b/crates/larp-hle/src/mapmouse.rs
+index 0c9ebfd..159625a 100644
+--- a/crates/larp-hle/src/mapmouse.rs
++++ b/crates/larp-hle/src/mapmouse.rs
+@@ -574,7 +574,7 @@ fn take_map_inputs() -> (Option<DragStep>, i32) {
+ /// map's cursor where the mouse is, and apply the drag and the wheel.
+ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
+     let Some(ret) = MAP_CAM_CALLS.with(|c| c.borrow_mut().pop()) else {
+-        std::process::abort();
++        crate::hook_return_lost("the map camera hook (mapmouse)");
+     };
+     // SAFETY: `after_code`'s return-address slot on the stack.
+     unsafe { *slot = ret };
+diff --git a/crates/larp-hle/src/mousehook.rs b/crates/larp-hle/src/mousehook.rs
+index 58f2ce3..8951101 100644
+--- a/crates/larp-hle/src/mousehook.rs
++++ b/crates/larp-hle/src/mousehook.rs
+@@ -200,7 +200,7 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
+ 
+ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
+     let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
+-        std::process::abort();
++        crate::hook_return_lost("the mouse look hook (mousehook)");
+     };
+     // SAFETY: `after_code`'s return-address slot on the stack.
+     unsafe { *slot = ret };
+diff --git a/crates/larp-hle/src/vehicle.rs b/crates/larp-hle/src/vehicle.rs
+index 422f6eb..2d47c53 100644
+--- a/crates/larp-hle/src/vehicle.rs
++++ b/crates/larp-hle/src/vehicle.rs
+@@ -273,7 +273,7 @@ unsafe extern "C" fn ac_entered(regs: *mut Regs) {
+ 
+ unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
+     let Some((ret, ac, h, p)) = AC_CALLS.with(|c| c.borrow_mut().pop()) else {
+-        std::process::abort();
++        crate::hook_return_lost("the vehicle camera auto-center hook (vehicle)");
+     };
+     // SAFETY: the after stub's return-address slot on the stack.
+     unsafe { *slot = ret };

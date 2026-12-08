@@ -1,0 +1,114 @@
+diff --git a/docs/launchers/3-Play-SeriesS-KBM.bat b/docs/launchers/3-Play-SeriesS-KBM.bat
+index c00f38e..e91f9ee 100644
+--- a/docs/launchers/3-Play-SeriesS-KBM.bat
++++ b/docs/launchers/3-Play-SeriesS-KBM.bat
+@@ -11,7 +11,12 @@ if not exist "%LARP_ROOT%\game-dir.txt" (
+     exit /b 1
+ )
+ 
++rem game-dir.txt is UTF-8 (written by 1-Select-Game-Folder.bat): read it with code page 65001, then restore.
++set "LARP_OLD_CP="
++for /f "tokens=2 delims=:." %%c in ('chcp') do set /a "LARP_OLD_CP=%%c"
++chcp 65001 >nul
+ set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
++if defined LARP_OLD_CP chcp %LARP_OLD_CP% >nul
+ set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
+ if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
+ set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
+diff --git a/docs/launchers/3-Play-SeriesX-KBM.bat b/docs/launchers/3-Play-SeriesX-KBM.bat
+index 570b3cf..3e1cf3f 100644
+--- a/docs/launchers/3-Play-SeriesX-KBM.bat
++++ b/docs/launchers/3-Play-SeriesX-KBM.bat
+@@ -11,7 +11,12 @@ if not exist "%LARP_ROOT%\game-dir.txt" (
+     exit /b 1
+ )
+ 
++rem game-dir.txt is UTF-8 (written by 1-Select-Game-Folder.bat): read it with code page 65001, then restore.
++set "LARP_OLD_CP="
++for /f "tokens=2 delims=:." %%c in ('chcp') do set /a "LARP_OLD_CP=%%c"
++chcp 65001 >nul
+ set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
++if defined LARP_OLD_CP chcp %LARP_OLD_CP% >nul
+ set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
+ if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
+ set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
+diff --git a/docs/launchers/4-Play-SeriesS-Gamepad-Xbox.bat b/docs/launchers/4-Play-SeriesS-Gamepad-Xbox.bat
+index 76d3a2a..346dcfc 100644
+--- a/docs/launchers/4-Play-SeriesS-Gamepad-Xbox.bat
++++ b/docs/launchers/4-Play-SeriesS-Gamepad-Xbox.bat
+@@ -11,7 +11,12 @@ if not exist "%LARP_ROOT%\game-dir.txt" (
+     exit /b 1
+ )
+ 
++rem game-dir.txt is UTF-8 (written by 1-Select-Game-Folder.bat): read it with code page 65001, then restore.
++set "LARP_OLD_CP="
++for /f "tokens=2 delims=:." %%c in ('chcp') do set /a "LARP_OLD_CP=%%c"
++chcp 65001 >nul
+ set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
++if defined LARP_OLD_CP chcp %LARP_OLD_CP% >nul
+ set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
+ if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
+ set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
+diff --git a/docs/launchers/4-Play-SeriesX-Gamepad-Xbox.bat b/docs/launchers/4-Play-SeriesX-Gamepad-Xbox.bat
+index 456ac5e..e00fe34 100644
+--- a/docs/launchers/4-Play-SeriesX-Gamepad-Xbox.bat
++++ b/docs/launchers/4-Play-SeriesX-Gamepad-Xbox.bat
+@@ -11,7 +11,12 @@ if not exist "%LARP_ROOT%\game-dir.txt" (
+     exit /b 1
+ )
+ 
++rem game-dir.txt is UTF-8 (written by 1-Select-Game-Folder.bat): read it with code page 65001, then restore.
++set "LARP_OLD_CP="
++for /f "tokens=2 delims=:." %%c in ('chcp') do set /a "LARP_OLD_CP=%%c"
++chcp 65001 >nul
+ set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
++if defined LARP_OLD_CP chcp %LARP_OLD_CP% >nul
+ set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
+ if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
+ set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
+diff --git a/docs/launchers/5-Play-SeriesS-Gamepad-PS.bat b/docs/launchers/5-Play-SeriesS-Gamepad-PS.bat
+index 30df460..51c0882 100644
+--- a/docs/launchers/5-Play-SeriesS-Gamepad-PS.bat
++++ b/docs/launchers/5-Play-SeriesS-Gamepad-PS.bat
+@@ -11,7 +11,12 @@ if not exist "%LARP_ROOT%\game-dir.txt" (
+     exit /b 1
+ )
+ 
++rem game-dir.txt is UTF-8 (written by 1-Select-Game-Folder.bat): read it with code page 65001, then restore.
++set "LARP_OLD_CP="
++for /f "tokens=2 delims=:." %%c in ('chcp') do set /a "LARP_OLD_CP=%%c"
++chcp 65001 >nul
+ set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
++if defined LARP_OLD_CP chcp %LARP_OLD_CP% >nul
+ set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
+ if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
+ set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
+diff --git a/docs/launchers/5-Play-SeriesX-Gamepad-PS.bat b/docs/launchers/5-Play-SeriesX-Gamepad-PS.bat
+index f3b821d..a34408b 100644
+--- a/docs/launchers/5-Play-SeriesX-Gamepad-PS.bat
++++ b/docs/launchers/5-Play-SeriesX-Gamepad-PS.bat
+@@ -11,7 +11,12 @@ if not exist "%LARP_ROOT%\game-dir.txt" (
+     exit /b 1
+ )
+ 
++rem game-dir.txt is UTF-8 (written by 1-Select-Game-Folder.bat): read it with code page 65001, then restore.
++set "LARP_OLD_CP="
++for /f "tokens=2 delims=:." %%c in ('chcp') do set /a "LARP_OLD_CP=%%c"
++chcp 65001 >nul
+ set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
++if defined LARP_OLD_CP chcp %LARP_OLD_CP% >nul
+ set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
+ if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
+ set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
+diff --git a/docs/launchers/README.md b/docs/launchers/README.md
+index 00b54dd..096c8b8 100644
+--- a/docs/launchers/README.md
++++ b/docs/launchers/README.md
+@@ -9,6 +9,7 @@ Each launcher pairs the right input mode (`LARP_CONTROLS`) with matching on-scre
+ Copy the `.bat` files from this folder into the root of your `Larp\` folder, then:
+ 
+ 1. **`1-Select-Game-Folder.bat`** — opens a folder picker for the directory containing `game_scarlett_master.exe` and writes `game-dir.txt`.
++   - *Creating `game-dir.txt` by hand:* put the full path of the game folder on the first line and save the file as UTF-8 without a BOM (Notepad: **UTF-8**, not *UTF-8 with BOM* or *ANSI*), the same way the folder picker writes it. With another encoding, letters outside English (e.g. Cyrillic) can be misread, and older copies of these launchers reject any path saved with a BOM.
+ 2. **`2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat`** *(NVIDIA GPUs only, run once as Administrator)* — sets the NVIDIA driver shader heap (`2048 MiB` for 12 GB+ VRAM or `1024 MiB` for 8–10 GB VRAM) via `larp.exe nv-profile`.
+    - *Optional:* **`2b-Optional-Defender-Exclusion-RunAsAdmin.bat`** *(run as Administrator)* - excludes only `cache\pipelines` from Windows Defender real-time scanning, or removes that exclusion again. The first start writes about 75,000 small files there; Defender used about 4.5% of all processor time during a measured first compilation, so the gain is a few percent at most.
+ 3. **Launch normally (NOT as Administrator)** using the file that matches your console profile and controller:
