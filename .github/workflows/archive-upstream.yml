@@ -113,7 +113,14 @@ jobs:
             done
 
             printf '%s\n' "$new_sha" > "$state_file"
-            git push origin "$new_sha:refs/heads/$branch"
+            if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null 2>&1; then
+              gh api --method PATCH \
+                "repos/$GITHUB_REPOSITORY/git/refs/heads/$branch" \
+                -f sha="$new_sha" -F force=false >/dev/null
+            else
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f ref="refs/heads/$branch" -f sha="$new_sha" >/dev/null
+            fi
           done
 
           if [[ -n "$(git status --porcelain -- .upstream-archive)" ]]; then
