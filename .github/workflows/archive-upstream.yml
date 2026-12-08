@@ -1,0 +1,125 @@
+name: Archive upstream source changes
+
+on:
+  schedule:
+    - cron: "0 22 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Mirror upstreams and record exact changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          today="$(TZ=Europe/Budapest date +%F)"
+          if [[ "$today" < "2026-12-07" || "$today" > "2026-12-12" ]]; then
+            echo "Outside the archival window; no updates made."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          sources=(
+            "iceboerg00/larp-amd|iceboerg00-larp-amd|track/larp-amd"
+            "larpcity/larp|larpcity-larp|track/larpcity-larp"
+          )
+          mkdir -p .upstream-archive/patches .upstream-archive/reports .upstream-archive/state
+
+          for entry in "${sources[@]}"; do
+            IFS='|' read -r repository key branch <<< "$entry"
+            remote_ref="refs/remotes/archive/$key"
+            git fetch --no-tags "https://github.com/$repository.git" \
+              "+refs/heads/main:$remote_ref"
+            new_sha="$(git rev-parse "$remote_ref")"
+
+            old_sha=""
+            state_file=".upstream-archive/state/$key.sha"
+            if [[ -f "$state_file" ]]; then
+              old_sha="$(cat "$state_file")"
+            fi
+
+            git fetch --no-tags origin \
+              "+refs/heads/$branch:refs/remotes/origin/$branch" 2>/dev/null || true
+            if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+              branch_sha="$(git rev-parse "refs/remotes/origin/$branch")"
+              if ! git merge-base --is-ancestor "$branch_sha" "$new_sha"; then
+                echo "Refusing to rewrite archived branch $branch; upstream history diverged." >&2
+                exit 1
+              fi
+            fi
+
+            if [[ -n "$old_sha" ]]; then
+              if ! git merge-base --is-ancestor "$old_sha" "$new_sha"; then
+                echo "Refusing to skip or rewrite commits for $repository." >&2
+                exit 1
+              fi
+              range="$old_sha..$new_sha"
+            else
+              baseline="$(git rev-list --first-parent --before="2026-12-06T23:00:00Z" -n 1 "$new_sha" || true)"
+              if [[ -n "$baseline" ]]; then
+                range="$baseline..$new_sha"
+              else
+                range="$new_sha"
+              fi
+            fi
+
+            report=".upstream-archive/reports/$today-$key.md"
+            {
+              echo "# $repository: changes captured $today"
+              echo
+              echo "Source branch: \`main\`"
+              echo "Archived tip: \`$new_sha\`"
+              echo
+            } > "$report"
+
+            patch_dir=".upstream-archive/patches/$key"
+            mkdir -p "$patch_dir"
+            mapfile -t commits < <(git rev-list --first-parent --reverse "$range")
+            for sha in "${commits[@]}"; do
+              subject="$(git log -1 --format=%s "$sha")"
+              {
+                echo "## $subject"
+                echo
+                echo "- Commit: \`$sha\`"
+                echo "- Date: $(git log -1 --format=%cI "$sha")"
+                echo "- Files:"
+                git diff-tree --no-commit-id --name-status -r --first-parent "$sha" |
+                  sed 's/^/  - `/; s/$/`/'
+                echo
+                echo "Exact patch: [\`$sha.patch\`](../patches/$key/$sha.patch)"
+                echo
+              } >> "$report"
+
+              patch_file="$patch_dir/$sha.patch"
+              if git rev-parse "$sha^1" >/dev/null 2>&1; then
+                git diff --binary --no-ext-diff "$sha^1" "$sha" -- > "$patch_file"
+              else
+                git show --root --binary --no-ext-diff --format=fuller "$sha" > "$patch_file"
+              fi
+            done
+
+            printf '%s\n' "$new_sha" > "$state_file"
+            git push origin "$new_sha:refs/heads/$branch"
+          done
+
+          if [[ -n "$(git status --porcelain -- .upstream-archive)" ]]; then
+            git add .upstream-archive
+            git commit -m "Archive upstream changes through $today"
+            git push origin HEAD:main
+          else
+            echo "No new upstream changes to record."
+          fi
