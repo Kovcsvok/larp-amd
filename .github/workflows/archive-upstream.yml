@@ -19,7 +19,7 @@ jobs:
 
       - name: Mirror upstreams and record exact changes
         env:
-          GH_TOKEN: ${{ secrets.ARCHIVE_PAT }}
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
@@ -28,11 +28,6 @@ jobs:
           if [[ "$today" < "2026-12-07" || "$today" > "2026-12-12" ]]; then
             echo "Outside the archival window; no updates made."
             exit 0
-          fi
-
-          if [[ -z "$GH_TOKEN" ]]; then
-            echo "::error::Add the ARCHIVE_PAT repository secret with Contents and Workflows write access."
-            exit 1
           fi
 
           git config user.name "github-actions[bot]"
