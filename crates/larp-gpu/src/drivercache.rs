@@ -1,201 +1,202 @@
-//! Opt-in `LARP_DRIVER_CACHE_QUIET=1` (default off; ported from
-//! `RicerBoy/DropItLikeItsHot` 1.3 RC4, quiet-time rule after Atlas Package
-//! C07, GPL-3.0-or-later): trims NVIDIA's mapped shader cache views
-//! (`%LOCALAPPDATA%\NVIDIA\DXCache\*.nvph`) out of the process working set at
-//! quiet times only.
+//! Opt-in trimming of NVIDIA DXCache .nvph mappings (GPL-3.0-or-later,
+//! adapted from RicerBoy/DropItLikeItsHot 1.3 RC4).
 //!
-//! NVIDIA's driver maps its disk cache of compiled shaders whole into the
-//! process, and pages read during start-up stay in the process's working set
-//! as clean file-backed shared pages. On RAM-constrained systems, keeping
-//! gigabytes of cold cache entries resident competes with the title's and
-//! layer's private memory.
+//! Five attempts at 60-second intervals, starting only 120 seconds after
+//! the title finishes constructing its render phases. Missing phase hooks
+//! leave trimming disabled. Ten seconds below 1,000 draws/sec with fresh
+//! samples are required before each chunk. Each identified view is attempted once.
 //!
-//! `VirtualUnlock` on unlocked memory removes those clean pages from the
-//! working set onto Windows' standby list (zero pagefile writes; any page read
-//! again is a soft fault). Trimming in [`PIECE`]-byte chunks with a short
-//! pause between avoids holding the working-set lock across other threads'
-//! faults.
-//!
-//! To avoid stalling during warm-up or initial world streaming, each newly
-//! discovered view is trimmed once, only at a quiet time ([`quiet`]):
-//! - at the menu after shader warm-up has released the title
-//!   (`crate::pipeline::holding_input` was true and is now false, and world
-//!   rendering has not started), or
-//! - [`QUIET_AFTER_WORLD`] (120 s) after world rendering begins (detected by
-//!   draw rate exceeding [`WORLD_DRAWS_PER_SEC`], rather than cumulative draw
-//!   count since launch so sitting in the menu never triggers the world timer).
-//!
-//! Scans run every [`SCAN_EVERY_SECS`] seconds for the first [`LOOKS`] passes
-//! so the background thread does not walk the process address space for the
-//! entire session.
+//! VirtualUnlock can evict unlocked pages. Subsequent accesses may require
+//! soft or hard faults depending on memory pressure. Runtime A/B must track
+//! pipeline creation latency as well as available RAM and working set.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Seconds between address-space scans for newly mapped `DXCache` views.
 const SCAN_EVERY_SECS: u64 = 60;
-/// Number of scans performed before the background thread exits.
 const LOOKS: u32 = 5;
-/// Bytes trimmed per `VirtualUnlock` step before briefly yielding.
 const PIECE: usize = 64 << 20;
-
-/// Time after world rendering begins before a trim is considered quiet.
 const QUIET_AFTER_WORLD: Duration = Duration::from_secs(120);
-/// Sustained draw rate (draws/sec) distinguishing active world rendering
-/// (~60,000–250,000 draws/sec) from menu rendering (~50–500 draws/sec).
-const WORLD_DRAWS_PER_SEC: u64 = 5_000;
-/// Minimum sampling window before evaluating draw rate.
-const WORLD_SAMPLE_WINDOW: Duration = Duration::from_secs(1);
+const IDLE_DWELL: Duration = Duration::from_secs(10);
+const SAMPLE_MAX_AGE: Duration = Duration::from_secs(3);
+const IDLE_DRAWS_PER_SEC: u128 = 1000;
+static ACTIVITY: Mutex<Activity> = Mutex::new(Activity {
+    sample: None,
+    low_since: None,
+});
+static WORLD_READY: OnceLock<Instant> = OnceLock::new();
 
-/// `LARP_DRIVER_CACHE_QUIET=1` (opt-in, default off): trims mapped
-/// `%LOCALAPPDATA%\NVIDIA\DXCache\*.nvph` views out of the process working set
-/// once at quiet times only ([`quiet_now`]).
-fn quiet_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_DRIVER_CACHE_QUIET").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        });
-        if on {
-            tracing::info!(
-                "driver shader cache: views taken out at quiet times only, at the menu after the warm-up or 120 s into the world (LARP_DRIVER_CACHE_QUIET=1)"
-            );
-        }
-        on
-    })
-}
-
-/// Tracks world entry using draw-rate deltas (`draws/sec`) rather than the
-/// monotonic cumulative counter `draw::drawn()`, so extended time in the menu
-/// never falsely latches world entry.
 #[derive(Default)]
-struct WorldTracker {
-    last_sample: Option<(Instant, u64)>,
-    world_at: Option<Instant>,
+struct Activity {
+    sample: Option<(Instant, u64)>,
+    low_since: Option<Instant>,
 }
 
-impl WorldTracker {
-    fn observe(&mut self, drawn: u64, now: Instant) -> Option<Duration> {
-        if let Some(at) = self.world_at {
-            return Some(now.saturating_duration_since(at));
-        }
-        match self.last_sample {
-            None => {
-                self.last_sample = Some((now, drawn));
-                None
+impl Activity {
+    fn observe(&mut self, now: Instant, drawn: u64) {
+        if let Some((before, count)) = self.sample {
+            let elapsed = now.saturating_duration_since(before);
+            if elapsed < Duration::from_secs(1) {
+                return;
             }
-            Some((prev_at, prev_drawn)) => {
-                let elapsed = now.saturating_duration_since(prev_at);
-                if elapsed < WORLD_SAMPLE_WINDOW {
-                    return None;
-                }
-                let delta = drawn.saturating_sub(prev_drawn);
-                self.last_sample = Some((now, drawn));
-                let rate = ((delta as u128) * 1_000) / elapsed.as_millis().max(1);
-                if rate >= u128::from(WORLD_DRAWS_PER_SEC) {
-                    self.world_at = Some(now);
-                    Some(Duration::ZERO)
-                } else {
-                    None
-                }
+            let low = elapsed <= SAMPLE_MAX_AGE
+                && drawn >= count
+                && u128::from(drawn - count) * 1000 < IDLE_DRAWS_PER_SEC * elapsed.as_millis();
+            if low {
+                self.low_since.get_or_insert(before);
+            } else {
+                self.low_since = None;
             }
         }
+        self.sample = Some((now, drawn));
+    }
+
+    fn idle(&self, now: Instant) -> bool {
+        self.sample
+            .is_some_and(|(at, _)| now.saturating_duration_since(at) <= SAMPLE_MAX_AGE)
+            && self
+                .low_since
+                .is_some_and(|at| now.saturating_duration_since(at) >= IDLE_DWELL)
     }
 }
 
-/// Whether now is a quiet time for a trim: `held` the warm-up held the title
-/// at some point and `holding` it holds it now, `world` the time since the
-/// world was first seen (none: not yet).
-fn quiet(held: bool, holding: bool, world: Option<Duration>) -> bool {
-    if holding {
-        return false;
-    }
-    match world {
-        Some(t) => t >= QUIET_AFTER_WORLD,
-        None => held,
+fn quiet_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_DRIVER_CACHE_QUIET"))
+}
+
+/// Called at the end of the title's render-phase construction, independently
+/// of the scan thread, so a short warm-cache load is remembered.
+pub(crate) fn world_ready() {
+    if quiet_on() {
+        let _ = WORLD_READY.set(Instant::now());
     }
 }
 
-/// [`quiet`] now (polled every second while a trim waits).
+fn quiet(holding: bool, world: Option<Duration>, idle: bool) -> bool {
+    !holding && idle && world.is_some_and(|elapsed| elapsed >= QUIET_AFTER_WORLD)
+}
+
 fn quiet_now() -> bool {
-    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static TRACKER: Mutex<WorldTracker> = Mutex::new(WorldTracker { last_sample: None, world_at: None });
-    let holding = crate::pipeline::holding_input();
-    if holding {
-        HELD.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    let world = TRACKER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .observe(crate::draw::drawn(), Instant::now());
-    quiet(HELD.load(std::sync::atomic::Ordering::Relaxed), holding, world)
+    quiet(
+        crate::pipeline::holding_input(),
+        WORLD_READY.get().map(Instant::elapsed),
+        ACTIVITY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .idle(Instant::now()),
+    )
 }
 
-/// Whether a mapped file is the driver's shader cache, by its path as the
-/// system gives it (`\Device\HarddiskVolume3\Users\...\NVIDIA\DXCache\x.nvph`).
 fn is_driver_cache(path: &str) -> bool {
-    path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
+    let path = path.to_ascii_lowercase();
+    let Some((_, file)) = path.rsplit_once("\\nvidia\\dxcache\\") else {
+        return false;
+    };
+    !file.contains('\\') && file.ends_with(".nvph")
 }
 
-/// Starts the thread once when `LARP_DRIVER_CACHE_QUIET=1` is enabled (called from the frame line's second).
+/// Samples activity once per second, starting five scans when the gate opens.
 pub(crate) fn second() {
     static STARTED: std::sync::Once = std::sync::Once::new();
+    if !quiet_on()
+        || crate::host::on_wine()
+        || !crate::host::host().is_some_and(|host| host.is_discrete_nvidia())
+    {
+        return;
+    }
+    ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe(Instant::now(), crate::draw::drawn());
+    if !quiet_now() {
+        return;
+    }
     STARTED.call_once(|| {
-        if !quiet_on() {
-            return;
-        }
-        let _ = std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("larp driver cache trim".into())
-            .spawn(run);
+            .spawn(run)
+        {
+            tracing::warn!(%error, "driver shader cache: could not start trim worker");
+        }
     });
 }
 
 fn run() {
     let mut done = Vec::new();
-    for _ in 0..LOOKS {
-        std::thread::sleep(Duration::from_secs(SCAN_EVERY_SECS));
-        let views = fresh(find(), &done);
-        let views = if !views.is_empty() && !quiet_now() {
-            while !quiet_now() {
-                std::thread::sleep(Duration::from_secs(1));
-            }
-            fresh(find(), &done)
-        } else {
-            views
-        };
-        if !views.is_empty() {
-            let before = working_set();
-            for &(base, len) in &views {
-                take_out(base, len, Duration::from_millis(2));
-            }
-            let after = working_set();
-            let mb = |b: u64| b >> 20;
-            done.extend(views.iter().map(|v| v.0));
-            tracing::info!(
-                "driver shader cache: {} views of {} MB taken out of the working set once; the working set {} -> {} MB",
-                views.len(),
-                mb(views.iter().map(|v| v.1 as u64).sum()),
-                mb(before),
-                mb(after),
-            );
+    for scan in 0..LOOKS {
+        if scan != 0 {
+            std::thread::sleep(Duration::from_secs(SCAN_EVERY_SECS));
         }
+        if !quiet_now() {
+            continue;
+        }
+        let views = fresh(find(), &done);
+        if views.is_empty() {
+            continue;
+        }
+        let before = working_set();
+        let available_before = crate::host::available_physical_ram();
+        let mut attempted = 0usize;
+        for view in views {
+            if !quiet_now() {
+                break;
+            }
+            if take_out_view(&view) {
+                attempted = attempted.saturating_add(view.len);
+                done.push(view);
+            }
+        }
+        tracing::info!(
+            attempted_view_mb = attempted >> 20,
+            working_set_before_mb = before >> 20,
+            working_set_after_mb = working_set() >> 20,
+            available_before_mb = available_before.map(|n| n >> 20),
+            available_after_mb = crate::host::available_physical_ram().map(|n| n >> 20),
+            "driver shader cache: completed trim attempts; working-set change includes concurrent process activity"
+        );
     }
 }
 
-/// The views of `found` whose base is not among those taken out already.
-fn fresh(found: Vec<(usize, usize)>, done: &[usize]) -> Vec<(usize, usize)> {
-    found.into_iter().filter(|v| !done.contains(&v.0)).collect()
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct View {
+    base: usize,
+    len: usize,
+    path: String,
+}
+
+fn fresh(found: Vec<View>, done: &[View]) -> Vec<View> {
+    found
+        .into_iter()
+        .filter(|view| view.len != 0 && !done.contains(view))
+        .collect()
+}
+
+fn mapped_name(base: usize) -> Option<String> {
+    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut name = [0u16; 32768];
+    // SAFETY: own process and a writable buffer with the advertised capacity.
+    let n = unsafe {
+        K32GetMappedFileNameW(
+            GetCurrentProcess(),
+            base as *const _,
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    } as usize;
+    (n > 0 && n < name.len()).then(|| String::from_utf16_lossy(&name[..n.min(name.len())]))
+}
+
+fn region_end(base: usize, len: usize, at: usize) -> Option<usize> {
+    base.checked_add(len).filter(|&next| next > at)
 }
 
 /// The views of the driver's shader cache in the process: base and length.
-fn find() -> Vec<(usize, usize)> {
+fn find() -> Vec<View> {
     use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
-    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut views = Vec::new();
     let mut at = 0usize;
-    let mut name = [0u16; 1024];
     loop {
         // SAFETY: plain data filled in by the query.
         let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -206,21 +207,15 @@ fn find() -> Vec<(usize, usize)> {
         let base = m.BaseAddress as usize;
         // One entry per view: its first region (a view's regions share its allocation base).
         if m.Type == MEM_MAPPED && m.AllocationBase as usize == base {
-            // SAFETY: our own process; `name` holds that many characters.
-            let n = unsafe {
-                K32GetMappedFileNameW(
-                    GetCurrentProcess(),
-                    base as *const _,
-                    name.as_mut_ptr(),
-                    name.len() as u32,
-                )
-            };
-            if n > 0 && is_driver_cache(&String::from_utf16_lossy(&name[..n as usize])) {
-                views.push((base, view_len(base)));
+            if let Some(path) = mapped_name(base).filter(|path| is_driver_cache(path)) {
+                let len = view_len(base);
+                if len != 0 {
+                    views.push(View { base, len, path });
+                }
             }
         }
-        match base.checked_add(m.RegionSize) {
-            Some(next) if next > at => at = next,
+        match region_end(base, m.RegionSize, at) {
+            Some(next) => at = next,
             _ => break,
         }
     }
@@ -239,25 +234,57 @@ fn view_len(base: usize) -> usize {
         if unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } == 0
             || m.AllocationBase as usize != base
         {
-            return at - base;
+            return at.saturating_sub(base);
         }
-        at = m.BaseAddress as usize + m.RegionSize;
+        let Some(next) = region_end(m.BaseAddress as usize, m.RegionSize, at) else {
+            return 0;
+        };
+        at = next;
     }
 }
 
-/// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
-/// time with `pause` between.
-fn take_out(base: usize, len: usize, pause: Duration) {
-    use windows_sys::Win32::System::Memory::VirtualUnlock;
-    let mut at = base;
-    while at < base + len {
-        let n = PIECE.min(base + len - at);
-        // SAFETY: a view of the process's own; on memory that is not locked the call
-        // fails with ERROR_NOT_LOCKED and has taken the pages out of the working set.
-        unsafe { VirtualUnlock(at as *const _, n) };
-        at += n;
-        std::thread::sleep(pause);
+/// Revalidates the mapped file and each committed region before every chunk.
+/// The driver owns these mappings. A concurrent unmap after the last query
+/// remains possible, and VirtualUnlock may fail for that chunk.
+fn take_out_view(view: &View) -> bool {
+    trim_view(view, quiet_now)
+}
+
+fn trim_view(view: &View, quiet_now: impl Fn() -> bool) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery, VirtualUnlock,
+    };
+    let Some(end) = view.base.checked_add(view.len) else {
+        return false;
+    };
+    let mut at = view.base;
+    while at < end {
+        if !quiet_now() || mapped_name(view.base).as_deref() != Some(view.path.as_str()) {
+            return false;
+        }
+        // SAFETY: writable query structure, current process address space.
+        let mut region: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(at as *const _, &mut region, size_of_val(&region)) } == 0
+            || region.Type != MEM_MAPPED
+            || region.State != MEM_COMMIT
+            || region.AllocationBase as usize != view.base
+        {
+            return false;
+        }
+        let Some(region_end) = region_end(region.BaseAddress as usize, region.RegionSize, at)
+        else {
+            return false;
+        };
+        let len = PIECE.min(end - at).min(region_end - at);
+        // SAFETY: the range was just queried in our process. No bytes are read
+        // or written. ERROR_NOT_LOCKED is expected when trimming unlocked pages.
+        unsafe { VirtualUnlock(at as *const _, len) };
+        at += len;
+        if at < end {
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
+    true
 }
 
 /// The process's working set in bytes.
@@ -280,61 +307,83 @@ mod tests {
     use super::*;
 
     #[test]
-    fn views_wait_for_a_quiet_time() {
-        // During the warm-up: never.
-        assert!(!quiet(true, true, None));
-        assert!(!quiet(true, true, Some(Duration::from_secs(600))));
-        // At the menu after the warm-up: yes; no warm-up seen: wait for the world.
-        assert!(quiet(true, false, None));
-        assert!(!quiet(false, false, None));
-        // The world's first two minutes: no; after: yes.
-        assert!(!quiet(true, false, Some(Duration::from_secs(9))));
-        assert!(quiet(false, false, Some(QUIET_AFTER_WORLD)));
-    }
-
-    #[test]
-    fn world_tracker_ignores_cumulative_menu_draws_and_latches_on_world_rate() {
-        let mut tracker = WorldTracker::default();
-        let t0 = Instant::now();
-        // Prime the tracker at launch.
-        assert_eq!(tracker.observe(0, t0), None);
-
-        // 10 minutes in the menu at 100 draws/sec = 60,000 cumulative draws (>> 1,000):
-        // must NOT trigger world entry so the menu-after-warmup branch stays reachable.
-        let mut drawn = 0u64;
-        for sec in 1..=600u64 {
-            drawn += 100;
-            assert_eq!(tracker.observe(drawn, t0 + Duration::from_secs(sec)), None);
+    fn continuously_busy_world_never_becomes_idle() {
+        let mut activity = Activity::default();
+        let now = Instant::now();
+        for second in 0..=400u64 {
+            let at = now + Duration::from_secs(second);
+            activity.observe(at, second * 250_000);
+            assert!(!activity.idle(at));
         }
-        assert!(quiet(true, false, None));
-
-        // Enter the world: +50,000 draws in 1 s latches world entry.
-        let enter_at = t0 + Duration::from_secs(601);
-        assert_eq!(tracker.observe(drawn + 50_000, enter_at), Some(Duration::ZERO));
-        assert!(!quiet(true, false, Some(Duration::ZERO)));
-
-        // Still held 119 s into the world, quiet once 120 s have elapsed.
-        assert_eq!(
-            tracker.observe(drawn + 50_000, enter_at + Duration::from_secs(119)),
-            Some(Duration::from_secs(119)),
-        );
-        assert!(!quiet(true, false, Some(Duration::from_secs(119))));
-        assert_eq!(
-            tracker.observe(drawn + 50_000, enter_at + QUIET_AFTER_WORLD),
-            Some(QUIET_AFTER_WORLD),
-        );
-        assert!(quiet(false, false, Some(QUIET_AFTER_WORLD)));
     }
 
     #[test]
-    fn a_view_is_taken_out_once() {
-        let found = vec![(0x1000_0000, 8 << 30), (0x9000_0000, 2 << 30)];
-        assert_eq!(fresh(found.clone(), &[]), found);
+    fn idle_dwell_resets_on_busy_stale_or_reset_samples() {
+        let mut activity = Activity::default();
+        let now = Instant::now();
+        for second in 0..=10u64 {
+            let at = now + Duration::from_secs(second);
+            activity.observe(at, second * 100);
+            assert_eq!(activity.idle(at), second == 10);
+        }
+        assert!(!activity.idle(now + Duration::from_secs(14)));
+        activity.observe(now + Duration::from_secs(11), 251_000);
+        assert!(!activity.idle(now + Duration::from_secs(11)));
+        activity.observe(now + Duration::from_secs(12), 0);
+        assert!(!activity.idle(now + Duration::from_secs(12)));
+        activity.observe(now + Duration::from_secs(30), 100);
+        assert!(!activity.idle(now + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn views_wait_for_render_phases_and_the_full_delay() {
+        assert!(!quiet(false, None, true));
+        assert!(!quiet(true, Some(Duration::from_secs(600)), true));
+        assert!(!quiet(false, Some(Duration::from_secs(119)), true));
+        assert!(quiet(false, Some(QUIET_AFTER_WORLD), true));
+        assert!(!quiet(false, Some(Duration::from_secs(600)), false));
+        // A long menu session has no phase completion event.
+        assert!(!quiet(false, None, true));
+        assert!(!quiet(false, Some(Duration::ZERO), true));
+    }
+
+    #[test]
+    fn view_identity_includes_length_and_path_and_excludes_empty_views() {
+        let view = View {
+            base: 0x1000,
+            len: 0x2000,
+            path: "cache.nvph".into(),
+        };
+        assert!(fresh(vec![view.clone()], &[view.clone()]).is_empty());
+        let resized = View {
+            len: 0x3000,
+            ..view.clone()
+        };
+        let renamed = View {
+            path: "other.nvph".into(),
+            ..view.clone()
+        };
         assert_eq!(
-            fresh(found.clone(), &[0x1000_0000]),
-            vec![(0x9000_0000, 2 << 30)]
+            fresh(vec![resized.clone(), renamed.clone()], &[view.clone()]),
+            vec![resized, renamed]
         );
-        assert!(fresh(found, &[0x1000_0000, 0x9000_0000]).is_empty());
+        assert!(fresh(vec![View { len: 0, ..view }], &[]).is_empty());
+    }
+
+    #[test]
+    fn region_walk_rejects_overflow_and_no_progress() {
+        assert_eq!(region_end(usize::MAX, 1, 0), None);
+        assert_eq!(region_end(4096, 0, 4096), None);
+        assert_eq!(region_end(4096, 4096, 8192), None);
+        assert_eq!(region_end(4096, 4096, 4096), Some(8192));
+    }
+
+    #[test]
+    fn only_nvph_files_are_eligible() {
+        assert!(!is_driver_cache(r"\Device\Volume\NVIDIA\DXCache\other.bin"));
+        assert!(!is_driver_cache(
+            r"\Device\Volume\NVIDIA\DXCache\nested\cache.nvph"
+        ));
     }
 
     #[test]
@@ -357,7 +406,8 @@ mod tests {
     /// after `take_out`; its bytes stay readable.
     #[test]
     fn takes_a_view_out_of_the_working_set() {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
             PAGE_READWRITE, UnmapViewOfFile,
@@ -379,10 +429,19 @@ mod tests {
             );
             q.iter().filter(|e| e[1] & 1 != 0).count()
         };
+        let path =
+            std::env::temp_dir().join(format!("larp-drivercache-test-{}.bin", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(LEN as u64).unwrap();
         // SAFETY: a section of ours, mapped, written, read and unmapped here.
         unsafe {
             let section = CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
+                file.as_raw_handle(),
                 std::ptr::null(),
                 PAGE_READWRITE,
                 0,
@@ -398,7 +457,20 @@ mod tests {
             let base = view as usize;
             assert_eq!(resident(base), LEN / 4096);
             assert_eq!(view_len(base), LEN);
-            take_out(base, LEN, Duration::ZERO);
+            let identity = View {
+                base,
+                len: LEN,
+                path: mapped_name(base).unwrap(),
+            };
+            assert!(!trim_view(&identity, || false));
+            assert!(!trim_view(
+                &View {
+                    path: "a different mapping".into(),
+                    ..identity.clone()
+                },
+                || true
+            ));
+            assert!(trim_view(&identity, || true));
             assert!(
                 resident(base) < LEN / 4096 / 8,
                 "{} pages still in the working set",
@@ -412,5 +484,7 @@ mod tests {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
             CloseHandle(section);
         }
+        drop(file);
+        std::fs::remove_file(path).unwrap();
     }
 }
