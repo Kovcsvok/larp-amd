@@ -14,7 +14,7 @@
 //! - On `larp-submit-ahead`, in the order of the title's calls across all
 //!   queues: submission preparation and host `ExecuteCommandLists`
 //!   (`crate::queue::Ahead::run`), plus any queue `Signal`, `Wait`, or
-//!   forwarded PIX marker made while queued calls are still pending.
+//!   forwarded PIX marker.
 //!
 //! Drain points ([`drain`]) where the title thread waits until every call
 //! queued so far has executed: `PresentX`, final queue `Release`, queue
@@ -27,24 +27,18 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
 
-/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
-fn opted_value(v: &str) -> bool {
-    let v = v.trim();
-    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-}
-
 /// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
+        if !larp_core::switch::on("LARP_SUBMIT_AHEAD") {
             return false;
         }
         if !crate::host::late() {
@@ -74,15 +68,15 @@ struct Line {
     done: u64,
 }
 
-static LINE: Mutex<Line> = Mutex::new(Line { queue: VecDeque::new(), pushed: 0, done: 0 });
+static LINE: Mutex<Line> = Mutex::new(Line {
+    queue: VecDeque::new(),
+    pushed: 0,
+    done: 0,
+});
 /// Signalled when work is pushed to [`LINE`].
 static GIVEN: Condvar = Condvar::new();
 /// Signalled when the worker completes work (wakes drains and full-queue waiters).
 static RAN: Condvar = Condvar::new();
-/// Lock-free mirror of [`Line::pushed`] and [`Line::done`] for [`busy`] (updated under [`LINE`]).
-static PUSHED: AtomicU64 = AtomicU64::new(0);
-static DONE: AtomicU64 = AtomicU64::new(0);
-
 thread_local! {
     /// True on the `larp-submit-ahead` worker thread.
     static WORKER: Cell<bool> = const { Cell::new(false) };
@@ -90,11 +84,6 @@ thread_local! {
 
 fn lock() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Whether any queued calls have not yet finished running. False when off.
-pub(crate) fn busy() -> bool {
-    on() && PUSHED.load(SeqCst) != DONE.load(SeqCst)
 }
 
 #[cfg(test)]
@@ -105,12 +94,13 @@ pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 pub(crate) fn has_pending() -> bool {
-    PUSHED.load(SeqCst) != DONE.load(SeqCst)
+    let line = lock();
+    line.pushed != line.done
 }
 
 #[cfg(test)]
 pub(crate) fn drain_pending(why: Drain) {
-    if !has_pending() || WORKER.get() {
+    if WORKER.get() {
         return;
     }
     wait_all(why);
@@ -173,38 +163,57 @@ fn push(work: Work) {
     let mut line = lock();
     if line.queue.len() >= MOST_QUEUED {
         let began = Instant::now();
+        let _waiting = crate::stall::doing(crate::stall::Doing::LineWait, 0);
+        add(FULL, 1);
+        #[cfg(test)]
+        FULL_REACHED.notify_all();
         while line.queue.len() >= MOST_QUEUED {
             line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
         }
-        add(FULL, 1);
         add(FULL_US, began.elapsed().as_micros() as u64);
     }
     line.queue.push_back((work, Instant::now()));
     line.pushed += 1;
-    PUSHED.store(line.pushed, SeqCst);
     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
     drop(line);
     GIVEN.notify_one();
 }
 
-/// Enqueues a detached title submission (taken starting at `began`).
-pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
-    add(CALLS, 1);
-    add(LISTS, ahead.lists() as u64);
-    push(Work::Lists(ahead));
+#[cfg(test)]
+static FULL_REACHED: Condvar = Condvar::new();
+
+static ADMISSION: Mutex<()> = Mutex::new(());
+
+/// Serializes preparation and admission of every queue operation.
+fn push_prepared(prepare: impl FnOnce() -> Work) {
+    let waiting = crate::stall::doing(crate::stall::Doing::LineWait, 0);
+    let admission = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    drop(waiting);
+    push(prepare());
+    drop(admission);
+}
+
+/// Detaches a title submission under the same admission lock as queue calls.
+pub(crate) fn push_lists(take: impl FnOnce() -> crate::queue::Ahead, began: Instant) {
+    push_prepared(|| {
+        let ahead = take();
+        add(CALLS, 1);
+        add(LISTS, ahead.lists() as u64);
+        Work::Lists(ahead)
+    });
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
-/// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
+/// Enqueues a queue operation through the same admission lock as submissions.
 pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
     add(OTHER, 1);
-    push(Work::Call(Box::new(call)));
+    push_prepared(|| Work::Call(Box::new(call)));
 }
 
 /// Waits until every call enqueued before this point has run.
 /// No-op on the worker thread itself or when the switch is off.
 pub(crate) fn drain(why: Drain) {
-    if !busy() || WORKER.get() {
+    if !on() || WORKER.get() {
         return;
     }
     wait_all(why);
@@ -212,8 +221,11 @@ pub(crate) fn drain(why: Drain) {
 
 fn wait_all(why: Drain) {
     let began = Instant::now();
+    let _waiting = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
+    let admission = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
     let mut line = lock();
     let target = line.pushed;
+    drop(admission);
     if line.done >= target {
         return;
     }
@@ -222,7 +234,10 @@ fn wait_all(why: Drain) {
     }
     drop(line);
     add(DRAINS + 2 * why as usize, 1);
-    add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
+    add(
+        DRAINS + 2 * why as usize + 1,
+        began.elapsed().as_micros() as u64,
+    );
 }
 
 fn run(work: Work) {
@@ -236,19 +251,17 @@ fn run(work: Work) {
 fn worker() {
     WORKER.set(true);
     crate::host::frame_thread();
-    // Match the title's submit thread priority so queued submissions are not delayed behind bulk workers.
-    // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
-    unsafe {
-        use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    }
+    // Keep the default NORMAL priority until exact-head hardware A/B justifies a boost.
     loop {
         let (work, at) = {
             let mut line = lock();
             while line.queue.is_empty() {
+                let _idle = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
             }
-            let Some((work, at)) = line.queue.pop_front() else { continue };
+            let Some((work, at)) = line.queue.pop_front() else {
+                continue;
+            };
             (work, at)
         };
         let delay = at.elapsed().as_micros() as u64;
@@ -261,14 +274,15 @@ fn worker() {
         let began = Instant::now();
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
             // Mirror the title-thread FFI boundary where unwinding is impossible.
-            tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting");
+            tracing::error!(
+                "submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting"
+            );
             std::process::abort();
         }
         add(RUN_US, began.elapsed().as_micros() as u64);
         {
             let mut line = lock();
             line.done += 1;
-            DONE.store(line.done, SeqCst);
         }
         RAN.notify_all();
     }
@@ -283,9 +297,18 @@ pub(crate) fn line(frames: f64) {
     let per = |v: u64| v as f64 / frames;
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let runs = s[RUNS].max(1);
-    let drain = |d: Drain| (per(s[DRAINS + 2 * d as usize]), ms(s[DRAINS + 2 * d as usize + 1]));
-    let (present, fence, release, other) =
-        (drain(Drain::Present), drain(Drain::Fence), drain(Drain::Release), drain(Drain::Other));
+    let drain = |d: Drain| {
+        (
+            per(s[DRAINS + 2 * d as usize]),
+            ms(s[DRAINS + 2 * d as usize + 1]),
+        )
+    };
+    let (present, fence, release, other) = (
+        drain(Drain::Present),
+        drain(Drain::Fence),
+        drain(Drain::Release),
+        drain(Drain::Other),
+    );
     tracing::info!(
         "submit ahead (LARP_SUBMIT_AHEAD), a frame over {frames:.0} frames: {:.1} title submissions ({:.1} lists) \
          and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
@@ -316,38 +339,85 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, opted_value, push, wait_all};
+    use super::{Drain, Work, push_prepared, wait_all};
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn opt_in_parsing_accepts_expected_values() {
-        assert!(opted_value("1"));
-        assert!(opted_value(" 1 "));
-        assert!(opted_value("on"));
-        assert!(opted_value("ON"));
-        assert!(opted_value("true"));
-        assert!(!opted_value("0"));
-        assert!(!opted_value("off"));
-        assert!(!opted_value("false"));
-        assert!(!opted_value(""));
-        assert!(!opted_value("2"));
+    fn preparation_reserves_order_before_detaching() {
+        let _serial = super::test_guard();
+        wait_all(Drain::Other);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let prepared_seen = Arc::clone(&seen);
+        let preparing = std::thread::spawn(move || {
+            push_prepared(|| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Work::Call(Box::new(move || {
+                    prepared_seen.lock().unwrap().push("submit")
+                }))
+            });
+        });
+        entered_rx.recv().unwrap();
+        let reserved = super::ADMISSION.try_lock().is_err();
+        let trailing_seen = Arc::clone(&seen);
+        let trailing = std::thread::spawn(move || {
+            super::push_call(move || trailing_seen.lock().unwrap().push("signal"));
+        });
+        drop(release_tx);
+        preparing.join().unwrap();
+        trailing.join().unwrap();
+        wait_all(Drain::Other);
+        assert!(
+            reserved,
+            "preparation must reserve queue admission before detaching"
+        );
+        assert_eq!(*seen.lock().unwrap(), vec!["submit", "signal"]);
     }
 
-    /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.
+    /// Fill the bounded FIFO while its worker is blocked, then admit one more call.
     #[test]
     fn calls_run_in_order_and_a_drain_waits_for_them() {
         let _serial = super::test_guard();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        for i in 0..200u32 {
-            let seen = Arc::clone(&seen);
-            push(Work::Call(Box::new(move || {
-                if i % 50 == 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                seen.lock().unwrap().push(i);
-            })));
-        }
         wait_all(Drain::Other);
-        assert_eq!(*seen.lock().unwrap(), (0..200).collect::<Vec<_>>());
+        super::STATS[super::QUEUED_MOST].store(0, super::Relaxed);
+        let full_before = super::STATS[super::FULL].load(super::Relaxed);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        super::push_call(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx.recv().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for i in 0..super::MOST_QUEUED {
+            let seen = Arc::clone(&seen);
+            super::push_call(move || seen.lock().unwrap().push(i));
+        }
+        let trailing_seen = Arc::clone(&seen);
+        let producer = std::thread::spawn(move || {
+            super::push_call(move || trailing_seen.lock().unwrap().push(super::MOST_QUEUED));
+            let _line = super::lock();
+            super::FULL_REACHED.notify_all();
+        });
+        {
+            let mut line = super::lock();
+            while super::STATS[super::FULL].load(super::Relaxed) == full_before
+                && line.queue.len() <= super::MOST_QUEUED
+            {
+                line = super::FULL_REACHED
+                    .wait(line)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        drop(release_tx);
+        producer.join().unwrap();
+        wait_all(Drain::Other);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            (0..=super::MOST_QUEUED).collect::<Vec<_>>()
+        );
+        assert!(super::STATS[super::QUEUED_MOST].load(super::Relaxed) <= super::MOST_QUEUED as u64);
     }
 }

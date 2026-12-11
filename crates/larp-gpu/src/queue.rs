@@ -289,14 +289,6 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    // `LARP_SUBMIT_AHEAD`: detach host lists on the title thread and prepare/submit on the layer thread.
-    if crate::submitahead::on() {
-        let began = std::time::Instant::now();
-        let ahead = Ahead::take(this, lists);
-        crate::dlssfg::submitted(lists);
-        crate::submitahead::push_lists(ahead, began);
-        return;
-    }
     let first = if lock(&queue(this).held).is_empty() {
         lists
             .iter()
@@ -320,6 +312,19 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
+    // `LARP_SUBMIT_AHEAD`: detach host lists on the title thread and prepare/submit on the layer thread.
+    if crate::submitahead::on() {
+        let began = std::time::Instant::now();
+        crate::submitahead::push_lists(
+            || {
+                let ahead = Ahead::take(this, lists);
+                crate::dlssfg::submitted(lists);
+                ahead
+            },
+            began,
+        );
+        return;
+    }
     if first > 0 && crate::host::late() {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
@@ -442,6 +447,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                 tracing::warn!(
                                     queue = format_args!("{q:#x}"),
                                     ?wait,
+                                    memory = ?wait.now(),
                                     "queues: a wait for a memory value was not met at a present; the queue runs on"
                                 );
                             }
@@ -888,17 +894,17 @@ fn emit_pix_op(q: &Queue, op: PixOp) {
 }
 
 fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
-    apply_pix_marker_ordered(this, marker, crate::pix::forward_enabled(), crate::submitahead::busy(), emit_pix_op);
+    apply_pix_marker_ordered(this, marker, crate::pix::forward_enabled(), crate::submitahead::on(), emit_pix_op);
 }
 
 fn apply_pix_marker_ordered(
     this: This,
     marker: crate::pix::DecodedMarker,
     forward: bool,
-    busy: bool,
+    ahead: bool,
     emit_now: impl FnOnce(&Queue, PixOp) + Send + 'static,
 ) {
-    if forward && !this.is_null() && busy {
+    if forward && !this.is_null() && ahead {
         let queue_addr = this as usize;
         // SAFETY: `Queue::release` drains `submitahead` before dropping the queue.
         crate::submitahead::push_call(move || {
@@ -988,11 +994,11 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
-    signal_ordered(this, fence, value, crate::submitahead::busy())
+    signal_ordered(this, fence, value, crate::submitahead::on())
 }
 
-fn signal_ordered(this: This, fence: This, value: u64, busy: bool) -> HRESULT {
-    if !this.is_null() && busy {
+fn signal_ordered(this: This, fence: This, value: u64, ahead: bool) -> HRESULT {
+    if !this.is_null() && ahead {
         let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
         crate::submitahead::push_call(move || {
             let _ = signal_now(queue as This, fence.as_this(), value);
@@ -1028,11 +1034,11 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
-    wait_ordered(this, fence, value, crate::submitahead::busy())
+    wait_ordered(this, fence, value, crate::submitahead::on())
 }
 
-fn wait_ordered(this: This, fence: This, value: u64, busy: bool) -> HRESULT {
-    if !this.is_null() && busy {
+fn wait_ordered(this: This, fence: This, value: u64, ahead: bool) -> HRESULT {
+    if !this.is_null() && ahead {
         let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
         crate::submitahead::push_call(move || wait_now(queue as This, fence.as_this(), value));
         return S_OK;
@@ -2073,7 +2079,7 @@ mod tests {
     #[test]
     fn submitahead_orders_pix_signal_and_wait_behind_pending_work() {
         let _serial = crate::submitahead::test_guard();
-        use std::sync::{Arc, Barrier, Mutex};
+        use std::sync::{Arc, Mutex, mpsc};
 
         let make_fence = |initial: u64| -> This {
             let mut out: This = std::ptr::null();
@@ -2096,21 +2102,19 @@ mod tests {
 
         let (q, gate, progress) = (make_queue(), make_fence(0), make_fence(0));
         let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-        let entered = Arc::new(Barrier::new(2));
-        let release_gate = Arc::new(Barrier::new(2));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
 
         // Block the submit-ahead worker on a synthetic submission.
         {
             let events = Arc::clone(&events);
-            let entered = Arc::clone(&entered);
-            let release_gate = Arc::clone(&release_gate);
             crate::submitahead::push_call(move || {
-                entered.wait();
-                release_gate.wait();
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
                 events.lock().unwrap().push("submit");
             });
         }
-        entered.wait();
+        entered_rx.recv().unwrap();
         assert!(crate::submitahead::has_pending());
 
         // Forwarded PIX marker, Signal, and Wait all queue behind the blocked submission.
@@ -2135,7 +2139,7 @@ mod tests {
         assert_eq!(crate::fence::value(progress), 0);
 
         // Unblock the worker and drain (as Present/Release/Suspend/Fence wait do).
-        release_gate.wait();
+        drop(release_tx);
         crate::submitahead::drain_pending(crate::submitahead::Drain::Present);
 
         // Submission ran first, then PIX marker, then Signal(7); Wait(gate==1) held Signal(9).
@@ -2159,8 +2163,7 @@ mod tests {
     #[test]
     fn submitahead_drain_waits_for_queued_signal_before_returning() {
         let _serial = crate::submitahead::test_guard();
-        use std::sync::{Arc, Barrier};
-        use std::time::{Duration, Instant};
+        use std::sync::mpsc;
 
         let mut fence: This = std::ptr::null();
         assert_eq!(
@@ -2171,19 +2174,18 @@ mod tests {
         let mut q: This = std::ptr::null();
         assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
 
-        let started = Arc::new(Barrier::new(2));
-        let started_bg = Arc::clone(&started);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
         crate::submitahead::push_call(move || {
-            started_bg.wait();
-            std::thread::sleep(Duration::from_millis(60));
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
         });
-        started.wait();
+        entered_rx.recv().unwrap();
         assert_eq!(signal_ordered(q, fence, 42, crate::submitahead::has_pending()), S_OK);
         assert_eq!(crate::fence::value(fence), 0);
 
-        let t0 = Instant::now();
+        drop(release_tx);
         crate::submitahead::drain_pending(crate::submitahead::Drain::Release);
-        assert!(t0.elapsed() >= Duration::from_millis(40));
         assert_eq!(crate::fence::value(fence), 42);
 
         let rel_q: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*q).table().add(2)) };
