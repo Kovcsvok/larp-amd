@@ -52,7 +52,6 @@ const STALE: &str = "another build's, replaced at the next save";
 /// runtime knobs, scripted input, logging, stall and crash diagnostics,
 /// and this switch itself.
 const RUNTIME_ONLY: [&str; 28] = [
-const RUNTIME_ONLY: [&str; 27] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
