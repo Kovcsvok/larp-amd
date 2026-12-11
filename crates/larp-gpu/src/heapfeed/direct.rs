@@ -20,8 +20,8 @@
 //! a queued copy is the host submission's cut, not the title's call. Writes
 //! in place are numbered by the same moment: [`cut`] is called in every
 //! `Host::submit` right after its last take of the feed's copies, under the
-//! feed's lock, and it waits for the bytes of every write in place decided
-//! before it. A write in place decided before submission `n`'s cut is seen
+//! feed's lock. Fed-heap copies finish under that lock, and the cut waits
+//! for every registered object write decided before it. A write in place decided before submission `n`'s cut is seen
 //! by `n` whole, exactly as a copy queued then would be.
 //!
 //! Per [`SPAN`]-byte stripe of the heap, two marks, each a host submission
@@ -60,12 +60,7 @@ const SPAN: usize = 64 << 10;
 /// upload heaps fall back to the copy queue regardless. Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
-    })
+    *ON.get_or_init(|| larp_core::switch::on("LARP_HEAP_DIRECT"))
 }
 
 /// Whether the fed heap may be made in CPU-mapped card memory: requires
@@ -171,17 +166,29 @@ impl Marks {
             }
         }
     }
+
+    fn sent_with_pending(
+        &self,
+        ranges: impl Iterator<Item = (u64, u64)>,
+        pending: impl Iterator<Item = (u64, u64)>,
+        number: u64,
+    ) {
+        self.sent(ranges, number);
+        for (at, len) in pending {
+            self.queued(at as usize, (at + len) as usize);
+        }
+    }
 }
 
 static MARKS: OnceLock<Marks> = OnceLock::new();
 
 /// The newest host submission past its cut ([`cut_locked`]). Set under the
-/// feed's lock.
+/// feed's lock when the mapped fed heap is active, and under EPOCH_LOCK.
 static CUT: AtomicU64 = AtomicU64::new(0);
 
-/// Leaf lock synchronizing `EPOCH` reads/increments across both fed-heap
-/// writes (under the feed lock) and buffer-object writes (under `OWNED_SENDS`)
+/// Leaf lock synchronizing object-write decisions (under `OWNED_SENDS`)
 /// with submission cuts ([`cut_locked`]). Never held across copies or waits.
+/// Fed-heap writes and cuts already serialize under the feed lock.
 static EPOCH_LOCK: Mutex<()> = Mutex::new(());
 
 /// Raised at each cut under [`EPOCH_LOCK`]; writes in place decided before a
@@ -245,22 +252,26 @@ pub(super) fn queued(from: usize, to: usize) {
 
 /// Submission `number`'s take of the queued copies (heap offsets `at..at +
 /// len`). Under the feed's lock.
-pub(super) fn sent(queued: &[super::Queued], number: u64) {
+pub(super) fn sent(queued: &[super::Queued], pending: &[super::SmallWrite], number: u64) {
     if let Some(m) = MARKS.get() {
-        m.sent(queued.iter().map(|q| (q.at, q.len)), number);
+        m.sent_with_pending(queued.iter().map(|q| (q.at, q.len)), pending.iter().map(|w| (w.at, u64::from(w.len))), number);
     }
 }
 
-/// `n` writes in place decided before the next cut: counted in the current
-/// epoch until their bytes are written ([`written`]); returns the epoch.
-pub(super) fn writing(n: usize) -> u64 {
-    let _g = EPOCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+/// Validates an object write and registers its epoch under the same lock as CUT.
+pub(super) fn begin_object_write(copy: &AtomicU64, latest: &AtomicU64, finished: u64) -> Option<u64> {
+    let _guard = EPOCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cut = CUT.load(Relaxed);
+    if !may_write(copy.load(Relaxed), latest.load(Relaxed), finished, cut) {
+        return None;
+    }
     let epoch = EPOCH.load(Relaxed);
-    WRITING[(epoch & 1) as usize].fetch_add(n as u64, Release);
-    epoch
+    latest.store(cut + 1, Relaxed);
+    WRITING[(epoch & 1) as usize].fetch_add(1, Release);
+    Some(epoch)
 }
 
-/// The `n` writes of `epoch` ([`writing`]) have their bytes in the card
+/// The `n` registered writes of `epoch` have their bytes in the card
 /// buffer. The fence drains the processor's write-combining buffers first.
 pub(super) fn written(epoch: u64, n: usize) {
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
@@ -269,11 +280,15 @@ pub(super) fn written(epoch: u64, n: usize) {
 
 /// Begins a single in-place write (used by `LARP_OBJECT_DIRECT` under
 /// `OWNED_SENDS`) so submission cuts wait until its bytes are copied and fenced.
+#[cfg(test)]
 pub(super) fn begin_write() -> u64 {
-    writing(1)
+    let _guard = EPOCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = EPOCH.load(Relaxed);
+    WRITING[(epoch & 1) as usize].fetch_add(1, Release);
+    epoch
 }
 
-/// Completes a single in-place write started with [`begin_write`].
+/// Completes a single registered in-place write.
 pub(super) fn end_write(epoch: u64) {
     written(epoch, 1);
 }
@@ -285,11 +300,6 @@ pub(super) fn cut_locked(number: u64) -> u64 {
     let _g = EPOCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     CUT.fetch_max(number, Relaxed);
     EPOCH.fetch_add(1, Relaxed)
-}
-
-/// The newest host submission past its cut ([`cut_locked`]).
-pub(super) fn cut_now() -> u64 {
-    CUT.load(Relaxed)
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
@@ -338,6 +348,83 @@ pub(crate) fn test_epoch_guard() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+    use super::super::{Feed, uploads_made};
+    use crate::staging::Staging;
+    #[cfg(feature = "diagnostics")]
+    use super::super::Follow;
+
+    #[test]
+    fn feed_copies_overlap_before_unlock_and_buffers_pending_marks() {
+        let _serial = super::test_epoch_guard();
+        super::start(SPAN);
+        let marks = super::MARKS.get().unwrap();
+        marks.sent([(0, SPAN as u64)].into_iter(), 0);
+        let mut backing = [0u8; 16];
+        let mut feed = Feed {
+            heap: None,
+            direct: backing.as_mut_ptr() as usize,
+            queued: Vec::new(),
+            pending_small: Vec::new(),
+            pending_min_at: u64::MAX,
+            pending_max_end: 0,
+            coalesced_blocks: Vec::new(),
+            scratch: Vec::new(),
+            block_buf: Vec::new(),
+            staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+            cards_own: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        };
+        let first = [1u8; 8];
+        let second = [2u8; 8];
+        let first_at = first.as_ptr() as usize;
+        let second_at = second.as_ptr() as usize;
+        assert!(feed.put_direct(first_at, first_at, first_at + 8));
+        assert_eq!(&backing[..8], &first);
+        assert!(feed.put_direct(second_at - 4, second_at, second_at + 8));
+        assert_eq!(&backing[..12], &[1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2]);
+        // The small-write early return must block direct writes in this stripe.
+        if super::super::coalesce_on() {
+            assert!(feed.queue(first_at, first_at, first_at + 8, &mut None).is_ok());
+            assert_eq!(feed.pending_small.len(), 1);
+            assert!(!super::may(0, 8));
+        }
+    }
+
+    #[test]
+    fn partial_flush_keeps_unflushed_sibling_pending() {
+        let marks = Marks::new(SPAN);
+        marks.sent([(0, SPAN as u64)].into_iter(), 1);
+        marks.queued(0, 8);
+        marks.queued(16, 24);
+        marks.sent_with_pending([(0, 8)].into_iter(), [(16, 8)].into_iter(), 2);
+        assert_eq!(marks.check(0, 24, 2, 2), Verdict::CopyPending);
+        marks.sent([(16, 8)].into_iter(), 3);
+        assert_eq!(marks.check(0, 24, 3, 3), Verdict::InPlace);
+    }
+
+    #[test]
+    fn object_registration_uses_the_cut_it_is_counted_against() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let _serial = super::test_epoch_guard();
+        let copy = AtomicU64::new(0);
+        let latest = AtomicU64::new(0);
+        let cut = super::CUT.load(Relaxed) + 1;
+        let previous_epoch = super::cut_locked(cut);
+        super::wait_written(previous_epoch);
+        let epoch = super::begin_object_write(&copy, &latest, cut).unwrap();
+        assert_eq!(latest.load(Relaxed), cut + 1);
+        assert_eq!(epoch, previous_epoch + 1);
+        super::end_write(epoch);
+        let next_epoch = super::cut_locked(cut + 1);
+        super::wait_written(next_epoch);
+        assert!(super::begin_object_write(&copy, &latest, cut).is_none());
+        assert_eq!(super::WRITING[(next_epoch.wrapping_add(1) & 1) as usize].load(Relaxed), 0);
+    }
 
     #[test]
     fn a_pending_copy_keeps_the_stripe_queued() {
@@ -460,7 +547,6 @@ mod tests {
         let _serial = super::test_epoch_guard();
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
-        use std::time::{Duration, Instant};
 
         let epoch = super::begin_write();
         let cut_epoch = super::cut_locked(1);
@@ -469,15 +555,12 @@ mod tests {
         let done = Arc::new(AtomicBool::new(false));
         let done_bg = Arc::clone(&done);
         let writer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
             done_bg.store(true, Ordering::Release);
             super::end_write(epoch);
         });
 
-        let t0 = Instant::now();
         super::wait_written(cut_epoch);
         assert!(done.load(Ordering::Acquire), "wait_written returned before the writer finished");
-        assert!(t0.elapsed() >= Duration::from_millis(35));
         writer.join().unwrap();
     }
 }

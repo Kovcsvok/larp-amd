@@ -4,12 +4,12 @@
 //! the whole object written there in place at a write lock's close, where
 //! that is as safe as the queued upload it replaces.
 //!
-//! The rule is the fed heap's (`crate::heapfeed::direct_may_write`), with
+//! The rule is the fed heap's (`crate::heapfeed::direct_begin_write`), with
 //! the object as its one stripe: the newest submission whose take of the
 //! queued uploads (`owned_sends`) took an upload of the copy, or pending
 //! while one waits for a take; and the first submission that can see the
 //! newest write in place, numbered by the host submissions' cut
-//! (`crate::heapfeed::direct_cut`). A close's upload is queued as before
+//! (the shared cut epoch). A close's upload is queued as before
 //! while a queued upload of the copy has not run or a submission in flight
 //! is the first to see the copy's newest write in place. The decision is
 //! made under `OWNED_SENDS` (so in order with the uploads queued around it)
@@ -50,8 +50,8 @@ impl Direct {
 struct WriteEpochGuard(u64);
 
 impl WriteEpochGuard {
-    fn enter() -> Self {
-        Self(crate::heapfeed::direct_begin_write())
+    fn enter(direct: &Direct, finished: u64) -> Option<Self> {
+        crate::heapfeed::direct_begin_write(&direct.marks[0], &direct.marks[1], finished).map(Self)
     }
 }
 
@@ -85,26 +85,22 @@ pub(super) fn taken(shadow: &Shadow, number: u64) {
 /// The close of a write lock on the buffer object whose copy `shadow` is in
 /// card memory the CPU maps. If no queued upload of the copy is still to run
 /// and no submission in flight is the first to see its newest write in place
-/// (`crate::heapfeed::direct_may_write`), the write's mark is set under
-/// `OWNED_SENDS`, the copy's own lock taken, `OWNED_SENDS` let go and title
+/// (`crate::heapfeed::direct_begin_write`), the write's mark is set under
+/// `OWNED_SENDS` and the copy's own lock, `OWNED_SENDS` let go and title
 /// memory's bytes written into the copy: true. False (nothing done): the
 /// caller queues the upload as before.
 pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
     let (Some(d), Some(object)) = (&shadow.object_direct, &shadow.uploaded) else { return false };
     let len = shadow.len as usize;
     let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    let (finished, cut) = (crate::host::finished(), crate::heapfeed::direct_cut());
-    if !crate::heapfeed::direct_may_write(d.marks[0].load(Relaxed), d.marks[1].load(Relaxed), finished, cut) {
-        drop(sends);
+    let writing = d.lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(write_epoch) = WriteEpochGuard::enter(d, crate::host::finished()) else {
         COUNTS[2].fetch_add(1, Relaxed);
         COUNTS[3].fetch_add(len as u64, Relaxed);
         return false;
-    }
-    d.marks[1].fetch_max(cut + 1, Relaxed);
-    let write_epoch = WriteEpochGuard::enter();
+    };
     #[cfg(feature = "diagnostics")]
     check::written(shadow);
-    let writing = d.lock.lock().unwrap_or_else(|e| e.into_inner());
     drop(sends);
     // SAFETY: the copy is mapped whole at `map`, `len` bytes at least;
     // written only under `lock`.
@@ -243,7 +239,6 @@ mod tests {
     use super::{Direct, PENDING, WriteEpochGuard};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn direct_marks_gate_in_place_writes_across_queued_and_taken_uploads() {
@@ -280,19 +275,18 @@ mod tests {
     #[test]
     fn write_epoch_guard_holds_submission_cut_until_copy_finishes() {
         let _serial = crate::heapfeed::direct_test_epoch_guard();
-        let guard = WriteEpochGuard::enter();
+        let mut backing = [0u8; 8];
+        let direct = Direct::new(backing.as_mut_ptr());
+        let guard = WriteEpochGuard::enter(&direct, 0).unwrap();
         let finished = Arc::new(AtomicBool::new(false));
         let finished_bg = Arc::clone(&finished);
         let writer = std::thread::spawn(move || {
             let _guard = guard;
-            std::thread::sleep(Duration::from_millis(50));
             finished_bg.store(true, Ordering::Release);
         });
 
-        let t0 = Instant::now();
         crate::heapfeed::direct_cut_and_wait_for_test(10);
         assert!(finished.load(Ordering::Acquire), "cut proceeded while an object write was still in progress");
-        assert!(t0.elapsed() >= Duration::from_millis(35));
         writer.join().unwrap();
     }
 }

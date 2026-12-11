@@ -71,12 +71,7 @@ pub(crate) mod rings;
 /// Read once.
 pub(crate) fn direct_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_OBJECT_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
-    })
+    *ON.get_or_init(|| larp_core::switch::on("LARP_OBJECT_DIRECT"))
 }
 
 /// The heap an object of the class lies in.
@@ -941,6 +936,17 @@ pub(crate) fn lock_closing(object: &Object) -> bool {
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);
+    }
+    seen
+}
+
+/// Closes a write lock that was opened on `object` before it left the class.
+/// Returns `true` if an open lock count was decremented, or `false` if none
+/// was open (so the unlock belongs to a lock opened after the object left).
+pub(crate) fn lock_closing_left(object: &Object) -> bool {
+    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    if seen {
+        object.events.fetch_add(1, Relaxed);
     }
     seen
 }
