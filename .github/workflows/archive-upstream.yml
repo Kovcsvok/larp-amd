@@ -19,7 +19,7 @@ jobs:
 
       - name: Mirror upstreams and record exact changes
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.ARCHIVE_PAT }}
         shell: bash
         run: |
           set -euo pipefail
@@ -28,6 +28,11 @@ jobs:
           if [[ "$today" < "2026-12-07" || "$today" > "2026-12-12" ]]; then
             echo "Outside the archival window; no updates made."
             exit 0
+          fi
+
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Add the ARCHIVE_PAT repository secret with Contents and Workflows write access."
+            exit 1
           fi
 
           git config user.name "github-actions[bot]"
@@ -52,6 +57,7 @@ jobs:
               old_sha="$(cat "$state_file")"
             fi
 
+            branch_sha=""
             git fetch --no-tags origin \
               "+refs/heads/$branch:refs/remotes/origin/$branch" 2>/dev/null || true
             if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
@@ -113,7 +119,9 @@ jobs:
             done
 
             printf '%s\n' "$new_sha" > "$state_file"
-            if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null 2>&1; then
+            if [[ "$branch_sha" == "$new_sha" ]]; then
+              echo "$branch is already up to date."
+            elif [[ -n "$branch_sha" ]]; then
               gh api --method PATCH \
                 "repos/$GITHUB_REPOSITORY/git/refs/heads/$branch" \
                 -f sha="$new_sha" -F force=false >/dev/null
