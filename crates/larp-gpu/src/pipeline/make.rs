@@ -324,8 +324,10 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    /// Made, or given up on: [`Self::done`], or [`Self::made`] set by a path that does not
+    /// set the flag (a key the driver crashed on, tests): those waits would never end.
     fn is_done(&self) -> bool {
-        self.done.load(Ordering::SeqCst)
+        self.done.load(Ordering::SeqCst) || self.made.get().is_some()
     }
 
     fn finish_with(&self, made: Option<HostPipeline>) {
