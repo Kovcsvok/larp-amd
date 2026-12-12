@@ -188,6 +188,8 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
 | `LARP_TITLE_WATCHDOG` | `0` | unset (left alone) | `0` tells the title's 30 s watchdog to quit (1.0.2.1 only), so a long stall is not ended as a crash at `+0x23cf683`. A real hang then stays a hang. |
 | `LARP_GPU_TIMING` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | `1` turns late submission off, in every build: each submission is sent to the card, waited for and copied back before the next one is prepared, which is slower but keeps the title and the card in step (for telling whether a fault needs late submission). In a diagnostics build each list is also run and timed on its own, and slow ones are logged with their commands. `0` and the other off words leave late submission on. |
 | `LARP_SUBMIT_AHEAD` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` (off) | Opt-in. Offloads command-list submission preparation and host `ExecuteCommandLists` (plus trailing queue `Signal`/`Wait` calls) onto a dedicated FIFO worker thread (`larp-submit-ahead`), letting the title thread return as soon as host lists are detached. Automatically disabled when `LARP_GPU_TIMING=1`. Does not affect shader or pipeline caches. The worker keeps NORMAL thread priority. Promote to default and remove this switch only after alternating exact-head A/B shows a repeatable frame-time benefit, with Debug Layer/DRED and FG 2x ordering validated. Remove the implementation and switch if representative recording-bound workloads remain flat or regress. |
+| `LARP_HEAP_DIRECT` | `1`, `on`, `true` to enable | `0` (off) | Opt-in. Allocates the fed graphics heap in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`, requires Windows 11 24H2+ with large BAR / ReBAR) and writes safe stripes in place instead of staging through the D3D12 copy queue. Falls back to the copy queue automatically when unsupported or when a stripe is in flight. Does not affect shader or pipeline caches. |
+| `LARP_OBJECT_DIRECT` | `1`, `on`, `true` to enable | `0` (off) | Opt-in. Allocates CPU-written buffer objects in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`) and writes closed write-lock ranges in place whenever no queued upload or in-flight submission references the object. Falls back to the copy queue automatically when unsupported or busy. Does not affect shader or pipeline caches. |
 | `LARP_MEMORY_ORPHANS` | `0`, `1` | `0` | Experimental (#468): releases the host copies of buffers the game has freed that only the address table of memory-reading shaders still holds, once idle for 8 frames, instead of keeping them until all 1,023 numbers are in use. Not yet checked in play; the `memory:` lines in the log (once a minute) show what it lets go. |
 | `LARP_HOST_RAM_FLOOR_MB` | `<MiB>`, `0` | `768` | Least free physical RAM (MiB) for making a new card-side shadow copy; below it copies stay on the host instead. `0` = off. Uploads that return host memory are never gated. |
 | `LARP_NO_ADVISOR` | `0`, `1` | `0` | Silences startup NVIDIA shader heap and XMP/EXPO RAM speed warnings. |
@@ -249,3 +251,15 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
 | `LARP_LIST_BENCH_MAX_FAILED` | `<count>` | unlimited | **Tests and benchmarks only.** The most failed entries that offline timing test accepts before it fails. |
 | `LARP_TEST_DEBUG_LAYER_CHILD` | set by the test itself | unset | **Tests only.** Marks the child process a D3D12 debug-layer test starts of itself; never set it by hand. |
 | `LARP_VIEW_AGE` | `0`/`off`, `1`/`on` | on under Wine, off on Windows | Temporary A/B switch (to be removed once validated): a streamed texture's host view is made ahead, and its slot waits until every submission started before the view was made has finished, so no list on the card reads a view younger than itself (NVIDIA on Linux: Xid 109 / Xid 31 hangs). An off word only counts such slot writes in the log (`view age` line); an on word turns the hold on outside Wine. |
+
+### Direct GPU-upload write experiment lifecycle
+
+`LARP_HEAP_DIRECT` and `LARP_OBJECT_DIRECT` remain default-off. Evaluate them
+independently and together against both-off on the same commit, scene and warm
+cache, reporting CPU write time, allocation count, copy-queue bytes/waits,
+frame-time p50/p95/p99 and 1% lows. Validate with the D3D12 Debug Layer and DRED.
+Promotion requires repeatable frame-time improvement with clean world-entry and
+sustained-play runs on supported Windows NVIDIA GPU-upload hardware. A flag
+without a repeatable benefit, or with unresolved corruption/device removals,
+should be removed before promoting this experiment. Hardware reports for
+locally patched commits must identify those commits separately.
