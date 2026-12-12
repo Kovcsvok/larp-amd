@@ -37,6 +37,7 @@ macro_rules! eprintln {
 
 mod submitzones;
 mod submitahead;
+mod drivercache;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
